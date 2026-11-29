@@ -22,6 +22,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "mag_fit.h"
+
 #define IIO_SYSFS_DIR   "/sys/bus/iio/devices"
 #define TARGET_IIO_NAME "bma255"
 #define MAGN_IIO_NAME   "bmc150_magn"
@@ -29,8 +31,6 @@
 #define MAGN_HANDLE     1
 #define NUM_SENSORS     2
 #define MAGN_MIN_DELAY_US 50000 /* 20 Hz */
-/* Span each axis must have seen before the hard-iron offset is trusted */
-#define MAGN_CAL_SPAN_UT 40.0f
 #define MIN_DELAY_US    10000    /* 100 Hz */
 #define MAX_DELAY_US    1000000  /* 1 Hz */
 #define DEFAULT_DELAY_NS (200000000LL) /* 200 ms */
@@ -55,9 +55,8 @@ struct pxa_sensors_context {
     float mount_matrix[9];
 
     /* Hard-iron calibration, microtesla */
-    float mag_min[3];
-    float mag_max[3];
-    bool mag_seen;
+    struct mag_cal mag;
+    float mag_last[3];
 };
 
 static const struct sensor_t s_all_sensors[NUM_SENSORS] = {
@@ -333,27 +332,25 @@ static int read_event(struct pxa_sensors_context *ctx, int handle,
         -raw[1] * st->scale * 100.0f,
         -raw[2] * st->scale * 100.0f,
     };
-    bool calibrated = true;
-    for (int i = 0; i < 3; i++) {
-        if (!ctx->mag_seen || u[i] < ctx->mag_min[i])
-            ctx->mag_min[i] = u[i];
-        if (!ctx->mag_seen || u[i] > ctx->mag_max[i])
-            ctx->mag_max[i] = u[i];
-        if (ctx->mag_max[i] - ctx->mag_min[i] < MAGN_CAL_SPAN_UT)
-            calibrated = false;
-    }
-    ctx->mag_seen = true;
-    if (calibrated) {
+    /* The driver reports overflow as a huge value: repeat the last good one */
+    if (mag_plausible(u))
+        memcpy(ctx->mag_last, u, sizeof(u));
+    else
+        memcpy(u, ctx->mag_last, sizeof(u));
+    mag_add(&ctx->mag, u);
+    if (ctx->mag.valid) {
         for (int i = 0; i < 3; i++)
-            u[i] -= (ctx->mag_max[i] + ctx->mag_min[i]) / 2.0f;
+            u[i] -= ctx->mag.centre[i];
     }
 
     ev->type = SENSOR_TYPE_MAGNETIC_FIELD;
     ev->magnetic.x = u[0];
     ev->magnetic.y = u[1];
     ev->magnetic.z = u[2];
-    ev->magnetic.status = calibrated ? SENSOR_STATUS_ACCURACY_MEDIUM
-                                     : SENSOR_STATUS_UNRELIABLE;
+    ev->magnetic.status =
+        !ctx->mag.valid ? SENSOR_STATUS_UNRELIABLE
+        : ctx->mag.rms < MAG_GOOD_RMS ? SENSOR_STATUS_ACCURACY_HIGH
+        : SENSOR_STATUS_ACCURACY_MEDIUM;
     return 0;
 }
 
