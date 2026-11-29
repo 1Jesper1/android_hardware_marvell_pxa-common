@@ -1,7 +1,8 @@
 /*
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * IIO Sensors HAL for Marvell PXA988 / PXA986 (Bosch BMA255 accelerometer)
+ * IIO Sensors HAL for Marvell PXA988 / PXA986
+ * (Bosch BMA255 accelerometer, BMC150 magnetometer)
  */
 
 #define LOG_TAG "sensors.pxa988"
@@ -23,10 +24,26 @@
 
 #define IIO_SYSFS_DIR   "/sys/bus/iio/devices"
 #define TARGET_IIO_NAME "bma255"
+#define MAGN_IIO_NAME   "bmc150_magn"
 #define ACCEL_HANDLE    0
+#define MAGN_HANDLE     1
+#define NUM_SENSORS     2
+#define MAGN_MIN_DELAY_US 50000 /* 20 Hz */
+/* Span each axis must have seen before the hard-iron offset is trusted */
+#define MAGN_CAL_SPAN_UT 40.0f
 #define MIN_DELAY_US    10000    /* 100 Hz */
 #define MAX_DELAY_US    1000000  /* 1 Hz */
 #define DEFAULT_DELAY_NS (200000000LL) /* 200 ms */
+
+struct pxa_sensor_state {
+    bool present;
+    bool enabled;
+    int flush_pending;
+    int64_t period_ns;
+    int64_t next_ns;
+    int fd[3];
+    float scale;
+};
 
 struct pxa_sensors_context {
     struct sensors_poll_device_1 device;
@@ -34,19 +51,16 @@ struct pxa_sensors_context {
     pthread_mutex_t lock;
     pthread_cond_t cond;
 
-    bool enabled;
-    int flush_pending;
-    int64_t sampling_period_ns;
-
-    char dev_path[256];
-    int fd_x;
-    int fd_y;
-    int fd_z;
-    float scale;
+    struct pxa_sensor_state sensor[NUM_SENSORS];
     float mount_matrix[9];
+
+    /* Hard-iron calibration, microtesla */
+    float mag_min[3];
+    float mag_max[3];
+    bool mag_seen;
 };
 
-static struct sensor_t s_sensor_list[] = {
+static const struct sensor_t s_all_sensors[NUM_SENSORS] = {
     {
         .name = "BMA255 3-axis Accelerometer",
         .vendor = "Bosch Sensortec",
@@ -65,11 +79,30 @@ static struct sensor_t s_sensor_list[] = {
         .flags = SENSOR_FLAG_CONTINUOUS_MODE,
         .reserved = {0},
     },
+    {
+        .name = "BMC150 3-axis Magnetometer",
+        .vendor = "Bosch Sensortec",
+        .version = 1,
+        .handle = MAGN_HANDLE,
+        .type = SENSOR_TYPE_MAGNETIC_FIELD,
+        .maxRange = 1300.0f,
+        .resolution = 0.0625f,
+        .power = 0.5f,
+        .minDelay = MAGN_MIN_DELAY_US,
+        .fifoReservedEventCount = 0,
+        .fifoMaxEventCount = 0,
+        .stringType = SENSOR_STRING_TYPE_MAGNETIC_FIELD,
+        .requiredPermission = "",
+        .maxDelay = MAX_DELAY_US,
+        .flags = SENSOR_FLAG_CONTINUOUS_MODE,
+        .reserved = {0},
+    },
 };
 
-/* Set at open. Without the accelerometer the HAL reports an empty list: failing
- * to open makes the service crash-loop and system_server wait for it forever. */
-static bool s_have_accel;
+/* Filled at open with the sensors found. An empty list is valid: failing to
+ * open makes the service crash-loop and system_server wait for it forever. */
+static struct sensor_t s_sensor_list[NUM_SENSORS];
+static int s_sensor_count;
 
 static int64_t get_boottime_ns(void) {
     struct timespec ts;
@@ -107,7 +140,9 @@ static int read_fd_int(int fd, int *out) {
     return 0;
 }
 
-static int find_bma255_device(struct pxa_sensors_context *ctx) {
+/* Open the three raw channels of the IIO device with the given name. */
+static int open_iio(const char *want, const char *chan, char *dev_path,
+                    size_t len, struct pxa_sensor_state *st) {
     DIR *dir = opendir(IIO_SYSFS_DIR);
     if (!dir) {
         ALOGE("Failed to open %s: %s", IIO_SYSFS_DIR, strerror(errno));
@@ -125,9 +160,8 @@ static int find_bma255_device(struct pxa_sensors_context *ctx) {
 
         snprintf(path, sizeof(path), "%s/%s/name", IIO_SYSFS_DIR, ent->d_name);
         if (read_sysfs_str(path, name, sizeof(name)) == 0 &&
-            strcmp(name, TARGET_IIO_NAME) == 0) {
-            snprintf(ctx->dev_path, sizeof(ctx->dev_path), "%s/%s",
-                     IIO_SYSFS_DIR, ent->d_name);
+            strcmp(name, want) == 0) {
+            snprintf(dev_path, len, "%s/%s", IIO_SYSFS_DIR, ent->d_name);
             found = 1;
             break;
         }
@@ -135,62 +169,81 @@ static int find_bma255_device(struct pxa_sensors_context *ctx) {
     closedir(dir);
 
     if (!found) {
-        ALOGE("IIO device '%s' not found under %s", TARGET_IIO_NAME, IIO_SYSFS_DIR);
+        ALOGW("IIO device '%s' not found", want);
         return -ENODEV;
     }
 
-    /* Read scale */
-    char buf[128];
-    snprintf(path, sizeof(path), "%s/in_accel_scale", ctx->dev_path);
-    if (read_sysfs_str(path, buf, sizeof(buf)) == 0) {
-        ctx->scale = strtof(buf, NULL);
-    } else {
-        ctx->scale = 0.0095768f;
-        ALOGW("Using default scale %f", ctx->scale);
-    }
-    s_sensor_list[0].resolution = ctx->scale;
-
-    /* Read mount-matrix (default to identity) */
-    ctx->mount_matrix[0] = 1.0f; ctx->mount_matrix[1] = 0.0f; ctx->mount_matrix[2] = 0.0f;
-    ctx->mount_matrix[3] = 0.0f; ctx->mount_matrix[4] = 1.0f; ctx->mount_matrix[5] = 0.0f;
-    ctx->mount_matrix[6] = 0.0f; ctx->mount_matrix[7] = 0.0f; ctx->mount_matrix[8] = 1.0f;
-
-    snprintf(path, sizeof(path), "%s/in_accel_mount_matrix", ctx->dev_path);
-    if (read_sysfs_str(path, buf, sizeof(buf)) == 0) {
-        float m[9];
-        if (sscanf(buf, "%f , %f , %f ; %f , %f , %f ; %f , %f , %f",
-                   &m[0], &m[1], &m[2],
-                   &m[3], &m[4], &m[5],
-                   &m[6], &m[7], &m[8]) == 9) {
-            memcpy(ctx->mount_matrix, m, sizeof(m));
-        } else {
-            ALOGW("Failed to parse mount_matrix: '%s'", buf);
+    static const char axis[3] = { 'x', 'y', 'z' };
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/in_%s_%c_raw", dev_path, chan, axis[i]);
+        st->fd[i] = open(path, O_RDONLY);
+        if (st->fd[i] < 0) {
+            ALOGE("Failed to open %s: %s", path, strerror(errno));
+            return -EACCES;
         }
     }
 
-    snprintf(path, sizeof(path), "%s/in_accel_x_raw", ctx->dev_path);
-    ctx->fd_x = open(path, O_RDONLY);
-    snprintf(path, sizeof(path), "%s/in_accel_y_raw", ctx->dev_path);
-    ctx->fd_y = open(path, O_RDONLY);
-    snprintf(path, sizeof(path), "%s/in_accel_z_raw", ctx->dev_path);
-    ctx->fd_z = open(path, O_RDONLY);
+    char buf[32];
+    snprintf(path, sizeof(path), "%s/in_%s_scale", dev_path, chan);
+    if (read_sysfs_str(path, buf, sizeof(buf)) == 0)
+        st->scale = strtof(buf, NULL);
 
-    if (ctx->fd_x < 0 || ctx->fd_y < 0 || ctx->fd_z < 0) {
-        ALOGE("Failed to open raw accel sysfs files under %s", ctx->dev_path);
-        return -EACCES;
+    st->present = true;
+    ALOGI("Initialized %s at %s (scale=%f)", want, dev_path, st->scale);
+    return 0;
+}
+
+static void find_sensors(struct pxa_sensors_context *ctx) {
+    char dev[256];
+    char path[320];
+    char buf[128];
+
+    /* Mount matrix defaults to identity */
+    ctx->mount_matrix[0] = ctx->mount_matrix[4] = ctx->mount_matrix[8] = 1.0f;
+
+    ctx->sensor[ACCEL_HANDLE].scale = 0.0095768f;
+    if (open_iio(TARGET_IIO_NAME, "accel", dev, sizeof(dev),
+                 &ctx->sensor[ACCEL_HANDLE]) == 0) {
+        snprintf(path, sizeof(path), "%s/in_accel_mount_matrix", dev);
+        if (read_sysfs_str(path, buf, sizeof(buf)) == 0) {
+            float m[9];
+            if (sscanf(buf, "%f , %f , %f ; %f , %f , %f ; %f , %f , %f",
+                       &m[0], &m[1], &m[2], &m[3], &m[4], &m[5],
+                       &m[6], &m[7], &m[8]) == 9)
+                memcpy(ctx->mount_matrix, m, sizeof(m));
+            else
+                ALOGW("Failed to parse mount_matrix: '%s'", buf);
+        }
     }
 
-    ALOGI("Initialized BMA255 at %s (scale=%f)", ctx->dev_path, ctx->scale);
-    return 0;
+    /* IIO reports gauss: 1/16 uT per count */
+    ctx->sensor[MAGN_HANDLE].scale = 0.000625f;
+    open_iio(MAGN_IIO_NAME, "magn", dev, sizeof(dev),
+             &ctx->sensor[MAGN_HANDLE]);
+
+    s_sensor_count = 0;
+    for (int i = 0; i < NUM_SENSORS; i++) {
+        if (!ctx->sensor[i].present)
+            continue;
+        s_sensor_list[s_sensor_count] = s_all_sensors[i];
+        if (i == ACCEL_HANDLE)
+            s_sensor_list[s_sensor_count].resolution = ctx->sensor[i].scale;
+        s_sensor_count++;
+    }
+}
+
+static bool valid_handle(int handle) {
+    return handle >= 0 && handle < NUM_SENSORS;
 }
 
 static int pxa_activate(struct sensors_poll_device_t *dev, int handle, int enabled) {
     struct pxa_sensors_context *ctx = (struct pxa_sensors_context *)dev;
-    if (handle != ACCEL_HANDLE)
+    if (!valid_handle(handle))
         return -EINVAL;
 
     pthread_mutex_lock(&ctx->lock);
-    ctx->enabled = (enabled != 0);
+    ctx->sensor[handle].enabled = (enabled != 0);
+    ctx->sensor[handle].next_ns = 0;
     pthread_cond_broadcast(&ctx->cond);
     pthread_mutex_unlock(&ctx->lock);
     return 0;
@@ -198,10 +251,10 @@ static int pxa_activate(struct sensors_poll_device_t *dev, int handle, int enabl
 
 static int pxa_set_delay(struct sensors_poll_device_t *dev, int handle, int64_t ns) {
     struct pxa_sensors_context *ctx = (struct pxa_sensors_context *)dev;
-    if (handle != ACCEL_HANDLE)
+    if (!valid_handle(handle))
         return -EINVAL;
 
-    int64_t min_ns = (int64_t)MIN_DELAY_US * 1000LL;
+    int64_t min_ns = (int64_t)s_all_sensors[handle].minDelay * 1000LL;
     int64_t max_ns = (int64_t)MAX_DELAY_US * 1000LL;
     if (ns < min_ns)
         ns = min_ns;
@@ -209,7 +262,8 @@ static int pxa_set_delay(struct sensors_poll_device_t *dev, int handle, int64_t 
         ns = max_ns;
 
     pthread_mutex_lock(&ctx->lock);
-    ctx->sampling_period_ns = ns;
+    ctx->sensor[handle].period_ns = ns;
+    ctx->sensor[handle].next_ns = 0;
     pthread_cond_broadcast(&ctx->cond);
     pthread_mutex_unlock(&ctx->lock);
     return 0;
@@ -224,17 +278,82 @@ static int pxa_batch(struct sensors_poll_device_1 *dev, int handle, int flags,
 
 static int pxa_flush(struct sensors_poll_device_1 *dev, int handle) {
     struct pxa_sensors_context *ctx = (struct pxa_sensors_context *)dev;
-    if (handle != ACCEL_HANDLE)
+    if (!valid_handle(handle))
         return -EINVAL;
 
     pthread_mutex_lock(&ctx->lock);
-    if (!ctx->enabled) {
+    if (!ctx->sensor[handle].enabled) {
         pthread_mutex_unlock(&ctx->lock);
         return -EINVAL;
     }
-    ctx->flush_pending++;
+    ctx->sensor[handle].flush_pending++;
     pthread_cond_broadcast(&ctx->cond);
     pthread_mutex_unlock(&ctx->lock);
+    return 0;
+}
+
+static int read_event(struct pxa_sensors_context *ctx, int handle,
+                      sensors_event_t *ev) {
+    struct pxa_sensor_state *st = &ctx->sensor[handle];
+    int raw[3];
+
+    for (int i = 0; i < 3; i++) {
+        if (read_fd_int(st->fd[i], &raw[i]) < 0)
+            return -EIO;
+    }
+
+    memset(ev, 0, sizeof(*ev));
+    ev->version = sizeof(sensors_event_t);
+    ev->sensor = handle;
+    ev->timestamp = get_boottime_ns();
+
+    if (handle == ACCEL_HANDLE) {
+        float a[3];
+        for (int i = 0; i < 3; i++)
+            a[i] = raw[i] * st->scale;
+        const float *m = ctx->mount_matrix;
+        /* Convert from the DTS landscape IIO mount-matrix (power/vol UP = -Y,
+         * Samsung logo/portrait top = +X) into Android's natural portrait
+         * sensor frame (+X = right, +Y = up, +Z = out of screen). */
+        float mx = m[0] * a[0] + m[1] * a[1] + m[2] * a[2];
+        float my = m[3] * a[0] + m[4] * a[1] + m[5] * a[2];
+        float mz = m[6] * a[0] + m[7] * a[1] + m[8] * a[2];
+        ev->type = SENSOR_TYPE_ACCELEROMETER;
+        ev->acceleration.x = -my;
+        ev->acceleration.y = mx;
+        ev->acceleration.z = mz;
+        ev->acceleration.status = SENSOR_STATUS_ACCURACY_HIGH;
+        return 0;
+    }
+
+    /* The magnetometer driver has no mount matrix: apply Samsung's placement
+     * P6 (x, -y, -z), the same as the accelerometer ends up with. */
+    float u[3] = {
+        raw[0] * st->scale * 100.0f,
+        -raw[1] * st->scale * 100.0f,
+        -raw[2] * st->scale * 100.0f,
+    };
+    bool calibrated = true;
+    for (int i = 0; i < 3; i++) {
+        if (!ctx->mag_seen || u[i] < ctx->mag_min[i])
+            ctx->mag_min[i] = u[i];
+        if (!ctx->mag_seen || u[i] > ctx->mag_max[i])
+            ctx->mag_max[i] = u[i];
+        if (ctx->mag_max[i] - ctx->mag_min[i] < MAGN_CAL_SPAN_UT)
+            calibrated = false;
+    }
+    ctx->mag_seen = true;
+    if (calibrated) {
+        for (int i = 0; i < 3; i++)
+            u[i] -= (ctx->mag_max[i] + ctx->mag_min[i]) / 2.0f;
+    }
+
+    ev->type = SENSOR_TYPE_MAGNETIC_FIELD;
+    ev->magnetic.x = u[0];
+    ev->magnetic.y = u[1];
+    ev->magnetic.z = u[2];
+    ev->magnetic.status = calibrated ? SENSOR_STATUS_ACCURACY_MEDIUM
+                                     : SENSOR_STATUS_UNRELIABLE;
     return 0;
 }
 
@@ -244,80 +363,63 @@ static int pxa_poll(struct sensors_poll_device_t *dev, sensors_event_t *data, in
         return -EINVAL;
 
     pthread_mutex_lock(&ctx->lock);
-    while (!ctx->enabled && ctx->flush_pending == 0) {
-        pthread_cond_wait(&ctx->cond, &ctx->lock);
+    for (;;) {
+        int n = 0;
+        int64_t now = get_boottime_ns();
+        int64_t wait_ns = -1;
+
+        for (int h = 0; h < NUM_SENSORS && n < count; h++) {
+            struct pxa_sensor_state *st = &ctx->sensor[h];
+
+            if (st->flush_pending > 0) {
+                st->flush_pending--;
+                memset(&data[n], 0, sizeof(data[n]));
+                data[n].version = META_DATA_VERSION;
+                data[n].type = SENSOR_TYPE_META_DATA;
+                data[n].meta_data.what = META_DATA_FLUSH_COMPLETE;
+                data[n].meta_data.sensor = h;
+                n++;
+                continue;
+            }
+            if (!st->enabled || !st->present)
+                continue;
+            if (st->next_ns <= now) {
+                st->next_ns = now + st->period_ns;
+                if (read_event(ctx, h, &data[n]) == 0)
+                    n++;
+            }
+            int64_t left = st->next_ns - now;
+            if (wait_ns < 0 || left < wait_ns)
+                wait_ns = left;
+        }
+
+        if (n > 0) {
+            pthread_mutex_unlock(&ctx->lock);
+            return n;
+        }
+
+        if (wait_ns < 0) {
+            pthread_cond_wait(&ctx->cond, &ctx->lock);
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int64_t target = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + wait_ns;
+            ts.tv_sec = target / 1000000000LL;
+            ts.tv_nsec = target % 1000000000LL;
+            pthread_cond_timedwait(&ctx->cond, &ctx->lock, &ts);
+        }
     }
-
-    if (ctx->flush_pending > 0) {
-        ctx->flush_pending--;
-        pthread_mutex_unlock(&ctx->lock);
-
-        memset(data, 0, sizeof(*data));
-        data->version = META_DATA_VERSION;
-        data->type = SENSOR_TYPE_META_DATA;
-        data->sensor = 0;
-        data->meta_data.what = META_DATA_FLUSH_COMPLETE;
-        data->meta_data.sensor = ACCEL_HANDLE;
-        data->timestamp = get_boottime_ns();
-        return 1;
-    }
-
-    int64_t period_ns = ctx->sampling_period_ns;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    int64_t target_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + period_ns;
-    ts.tv_sec = target_ns / 1000000000LL;
-    ts.tv_nsec = target_ns % 1000000000LL;
-
-    pthread_cond_timedwait(&ctx->cond, &ctx->lock, &ts);
-
-    bool still_enabled = ctx->enabled;
-    int flush_now = ctx->flush_pending;
-    pthread_mutex_unlock(&ctx->lock);
-
-    if (flush_now > 0)
-        return pxa_poll(dev, data, count);
-
-    if (!still_enabled)
-        return 0;
-
-    int rx = 0, ry = 0, rz = 0;
-    if (read_fd_int(ctx->fd_x, &rx) < 0 ||
-        read_fd_int(ctx->fd_y, &ry) < 0 ||
-        read_fd_int(ctx->fd_z, &rz) < 0) {
-        return -EIO;
-    }
-
-    float ax = rx * ctx->scale;
-    float ay = ry * ctx->scale;
-    float az = rz * ctx->scale;
-    const float *m = ctx->mount_matrix;
-
-    memset(data, 0, sizeof(*data));
-    data->version = sizeof(sensors_event_t);
-    data->sensor = ACCEL_HANDLE;
-    data->type = SENSOR_TYPE_ACCELEROMETER;
-    data->timestamp = get_boottime_ns();
-    /* Convert from the DTS landscape IIO mount-matrix (power/vol UP = -Y,
-     * Samsung logo/portrait top = +X) into Android's natural portrait sensor
-     * frame (+X = right/power-vol, +Y = up/Samsung logo, +Z = out of screen). */
-    float mx = m[0] * ax + m[1] * ay + m[2] * az;
-    float my = m[3] * ax + m[4] * ay + m[5] * az;
-    float mz = m[6] * ax + m[7] * ay + m[8] * az;
-    data->acceleration.x = -my;
-    data->acceleration.y = mx;
-    data->acceleration.z = mz;
-    data->acceleration.status = SENSOR_STATUS_ACCURACY_HIGH;
-
-    return 1;
 }
 
 static int pxa_close(struct hw_device_t *dev) {
     struct pxa_sensors_context *ctx = (struct pxa_sensors_context *)dev;
     if (ctx) {
-        if (ctx->fd_x >= 0) close(ctx->fd_x);
-        if (ctx->fd_y >= 0) close(ctx->fd_y);
-        if (ctx->fd_z >= 0) close(ctx->fd_z);
+        for (int h = 0; h < NUM_SENSORS; h++) {
+            for (int i = 0; i < 3; i++) {
+                if (ctx->sensor[h].fd[i] >= 0)
+                    close(ctx->sensor[h].fd[i]);
+            }
+        }
         pthread_cond_destroy(&ctx->cond);
         pthread_mutex_destroy(&ctx->lock);
         free(ctx);
@@ -329,7 +431,7 @@ static int pxa_get_sensors_list(struct sensors_module_t *module,
                                 struct sensor_t const **list) {
     (void)module;
     *list = s_sensor_list;
-    return s_have_accel ? sizeof(s_sensor_list) / sizeof(s_sensor_list[0]) : 0;
+    return s_sensor_count;
 }
 
 static int pxa_open_sensors(const struct hw_module_t *module, const char *id,
@@ -339,10 +441,11 @@ static int pxa_open_sensors(const struct hw_module_t *module, const char *id,
     if (!ctx)
         return -ENOMEM;
 
-    ctx->fd_x = -1;
-    ctx->fd_y = -1;
-    ctx->fd_z = -1;
-    ctx->sampling_period_ns = DEFAULT_DELAY_NS;
+    for (int h = 0; h < NUM_SENSORS; h++) {
+        for (int i = 0; i < 3; i++)
+            ctx->sensor[h].fd[i] = -1;
+        ctx->sensor[h].period_ns = DEFAULT_DELAY_NS;
+    }
 
     pthread_mutex_init(&ctx->lock, NULL);
     pthread_condattr_t attr;
@@ -351,9 +454,9 @@ static int pxa_open_sensors(const struct hw_module_t *module, const char *id,
     pthread_cond_init(&ctx->cond, &attr);
     pthread_condattr_destroy(&attr);
 
-    s_have_accel = find_bma255_device(ctx) == 0;
-    if (!s_have_accel)
-        ALOGW("No accelerometer, reporting no sensors");
+    find_sensors(ctx);
+    if (!s_sensor_count)
+        ALOGW("No sensors found, reporting an empty list");
 
     ctx->device.common.tag = HARDWARE_DEVICE_TAG;
     ctx->device.common.version = SENSORS_DEVICE_API_VERSION_1_3;
