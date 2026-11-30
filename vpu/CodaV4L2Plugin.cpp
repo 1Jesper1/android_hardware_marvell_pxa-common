@@ -1403,7 +1403,9 @@ protected:
                 if (mNativeBuffersEnabled) {
                     buffer_handle_t handle =
                             reinterpret_cast<buffer_handle_t>(outHeader->pBuffer);
-                    size_t dstStride = alignUp(mWidth, 32) * 4;
+                    // With adaptive playback the buffers are as wide as the largest
+                    // size the client asked for, not as wide as this picture.
+                    size_t dstStride = alignUp(outputBufferWidth(), 32) * 4;
                     size_t srcUVStride = mCaptureStride >> 1;
                     bool hwBlitted = false;
 
