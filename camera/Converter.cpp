@@ -1718,7 +1718,8 @@ static GLOBAL(void) jpeg_memory_dest (j_compress_ptr cinfo,void* buf,int sz)
  *  converts an input image in the YUYV format into a jpeg image and puts
  * it in a memory buffer.
  */
-int yuyv_to_jpeg(uint8_t* src, uint8_t* dst, int maxsize, int width, int height,int stride,int quality)
+int yuyv_to_jpeg(uint8_t* src, uint8_t* dst, int maxsize, int width, int height,int stride,int quality,
+                 int rotation)
 {
 	// Round height to a multiple of 16:
 	height &= (-16);
@@ -1778,6 +1779,19 @@ int yuyv_to_jpeg(uint8_t* src, uint8_t* dst, int maxsize, int width, int height,
 	jpeg_memory_dest(&cinfo,dst,maxsize);	// data written to mem
 
 	jpeg_start_compress (&cinfo, TRUE);
+
+	// The pixels stay as the sensor delivers them; the rotation the app asked
+	// for goes into an EXIF block holding only the Orientation tag.
+	JOCTET exif[] = {
+		'E', 'x', 'i', 'f', 0, 0,
+		'M', 'M', 0, 42, 0, 0, 0, 8,	// TIFF header, big endian
+		0, 1,							// one IFD entry
+		0x01, 0x12, 0, 3, 0, 0, 0, 1,	// Orientation, SHORT, count 1
+		0, 1, 0, 0,						// value (patched below)
+		0, 0, 0, 0						// no next IFD
+	};
+	exif[25] = rotation == 90 ? 6 : rotation == 180 ? 3 : rotation == 270 ? 8 : 1;
+	jpeg_write_marker(&cinfo, JPEG_APP0 + 1, exif, sizeof(exif));
 
 	uint8_t* yuyv = src;
 

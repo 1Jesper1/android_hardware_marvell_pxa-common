@@ -24,6 +24,10 @@
 #define CONFIG_FILE "/etc/camera.cfg"
 #define LOG_TAG "Camera_Factory"
 
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
 #include <cutils/log.h>
 #include <cutils/properties.h>
 #include "CameraFactory.h"
@@ -144,20 +148,31 @@ void CameraFactory::parseConfig(const char* configFile)
         }
     } else {
         ALOGD("%s not found, using camera configuration defaults", configFile);
-        char camera_node[] = "/dev/video0";
-        char camera_prop[] = "hal.camera.0";
-        char prop[PROPERTY_VALUE_MAX] = "";
-        while (camera_node[10] <= '9' && mCameraNum < 3) {
-            if (!access(camera_node, F_OK)) {
-                int facing = (mCameraNum == 0) ? CAMERA_FACING_BACK : CAMERA_FACING_FRONT;
-                int orientation = 0;
-                if (property_get(camera_prop, prop, "") > 0) {
-                    sscanf(prop, "%d,%d", &facing, &orientation);
-                    ALOGI("%s got facing=%d orient=%d from property %s", __FUNCTION__, facing, orientation, camera_prop);
-                }
-                newCameraConfig(facing, camera_node, orientation);
+        /* One camera per V4L2 input of /dev/video0: 0 = rear, 1 = front */
+        for (int i = 0; i < 2; i++) {
+            struct v4l2_input in;
+            memset(&in, 0, sizeof(in));
+            in.index = i;
+            int fd = open("/dev/video0", O_RDWR);
+            if (fd < 0)
+                break;
+            int ret = ioctl(fd, VIDIOC_ENUMINPUT, &in);
+            close(fd);
+            if (ret < 0)
+                break;
+
+            char device[32];
+            char camera_prop[32];
+            char prop[PROPERTY_VALUE_MAX] = "";
+            int facing = i ? CAMERA_FACING_FRONT : CAMERA_FACING_BACK;
+            int orientation = i ? 270 : 90;
+            snprintf(device, sizeof(device), "/dev/video0:%d", i);
+            snprintf(camera_prop, sizeof(camera_prop), "hal.camera.%d", i);
+            if (property_get(camera_prop, prop, "") > 0) {
+                sscanf(prop, "%d,%d", &facing, &orientation);
+                ALOGI("%s got facing=%d orient=%d from property %s", __FUNCTION__, facing, orientation, camera_prop);
             }
-            camera_node[10]++, camera_prop[11]++;
+            newCameraConfig(facing, device, orientation);
         }
     }
 }
