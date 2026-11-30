@@ -211,8 +211,14 @@ etna_link_shaders(struct etna_context *ctx, struct compiled_shader_state *cs,
    cs->PS_INPUT_COUNT =
       VIVS_PS_INPUT_COUNT_COUNT(link.num_varyings + 1) | /* Number of inputs plus position */
       VIVS_PS_INPUT_COUNT_UNK8(fs->input_count_unk8);
+   /* GC1000 rev 5037 (PXA988): with 2 or 3 temporaries per pixel thread,
+    * textured draws hang. 4 is enough in replay; 8 leaves a margin. */
+   unsigned ps_min_temps =
+      ctx->screen->model == 0x1000 && ctx->screen->revision == 0x5037 ? 8 : 0;
+
    cs->PS_TEMP_REGISTER_CONTROL =
-      VIVS_PS_TEMP_REGISTER_CONTROL_NUM_TEMPS(MAX2(fs->num_temps, link.num_varyings + 1));
+      VIVS_PS_TEMP_REGISTER_CONTROL_NUM_TEMPS(
+         MAX3(fs->num_temps, link.num_varyings + 1, ps_min_temps));
    cs->PS_START_PC = 0;
 
    /* Precompute PS_INPUT_COUNT and TEMP_REGISTER_CONTROL in the case of MSAA
@@ -221,7 +227,8 @@ etna_link_shaders(struct etna_context *ctx, struct compiled_shader_state *cs,
       VIVS_PS_INPUT_COUNT_COUNT(link.num_varyings + 2) | /* MSAA adds another input */
       VIVS_PS_INPUT_COUNT_UNK8(fs->input_count_unk8);
    cs->PS_TEMP_REGISTER_CONTROL_MSAA =
-      VIVS_PS_TEMP_REGISTER_CONTROL_NUM_TEMPS(MAX2(fs->num_temps, link.num_varyings + 2));
+      VIVS_PS_TEMP_REGISTER_CONTROL_NUM_TEMPS(
+         MAX3(fs->num_temps, link.num_varyings + 2, ps_min_temps));
 
    uint32_t total_components = 0;
    DEFINE_ETNA_BITARRAY(num_components, ETNA_NUM_VARYINGS, 4) = {0};
