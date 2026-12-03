@@ -32,7 +32,6 @@ PRODUCT_PACKAGES += \
     android.hardware.graphics.allocator@2.0-impl \
     android.hardware.graphics.allocator@2.0-service \
     android.hardware.graphics.mapper@2.0-impl \
-    android.hardware.graphics.composer@2.1-impl \
     android.hardware.graphics.composer@2.1-service \
     libGLES_mesa \
     gallium_dri \
@@ -48,7 +47,6 @@ PRODUCT_PROPERTY_OVERRIDES += \
 # Audio HAL (TinyALSA PXA-88PM805)
 PRODUCT_PACKAGES += \
     audio.primary.pxa988 \
-    audio.a2dp.default \
     audio.usb.default \
     audio.r_submix.default \
     android.hardware.audio@4.0-impl \
