@@ -88,7 +88,9 @@ int V4L2Wrapper::Connect() {
 
   {
     int in = input_;
-    if (IoctlLocked(VIDIOC_S_INPUT, &in) < 0) {
+    int cur = -1;
+    IoctlLocked(VIDIOC_G_INPUT, &cur);
+    if (cur != in && IoctlLocked(VIDIOC_S_INPUT, &in) < 0) {
       HAL_LOGE("S_INPUT %d failed: %s", input_, strerror(errno));
     }
   }
@@ -177,6 +179,7 @@ int V4L2Wrapper::StreamOff() {
   int32_t type = format_->type();
   int res = IoctlLocked(VIDIOC_STREAMOFF, &type);
   needs_warmup_ = true;
+  { std::lock_guard<std::mutex> g(buffer_queue_lock_); queue_order_.clear(); }
   // Calling STREAMOFF releases all queued buffers back to the user.
   // No buffers in flight.
   if (res < 0) {
@@ -626,83 +629,31 @@ int V4L2Wrapper::EnqueueRequest(
     HAL_LOGE("Stream format must be set before enqueuing buffers.");
     return -ENODEV;
   }
-
-  // Find a free buffer index. Could use some sort of persistent hinting
-  // here to improve expected efficiency, but buffers_.size() is expected
-  // to be low enough (<10 experimentally) that it's not worth it.
-  int index = -1;
-  {
-    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
-    for (size_t i = 0; i < buffers_.size(); ++i) {
-      if (!buffers_[i].active) {
-        index = i;
-        break;
-      }
+  // lt02wifi: the sensor runs continuously with all driver buffers queued;
+  // a request only takes a "slot" (buffers_[i] is a slot, not a V4L2 buffer)
+  // and is paired with the next frame the driver delivers (FIFO).
+  std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+  for (size_t i = 0; i < buffers_.size(); ++i) {
+    if (!buffers_[i].active) {
+      buffers_[i].request = request;
+      buffers_[i].active = true;
+      queue_order_.push_back(i);
+      return 0;
     }
   }
-  if (index < 0) {
-    // Note: The HAL should be tracking the number of buffers in flight
-    // for each stream, and should never overflow the device.
-    HAL_LOGE("Cannot enqueue buffer: stream is already full.");
-    return -ENODEV;
-  }
-
-  // Set up a v4l2 buffer struct.
-  v4l2_buffer device_buffer;
-  memset(&device_buffer, 0, sizeof(device_buffer));
-  device_buffer.type = format_->type();
-  device_buffer.memory = V4L2_MEMORY_MMAP;
-  device_buffer.index = index;
-
-  // Use QUERYBUF to ensure our buffer/device is in good shape,
-  // and fill out remaining fields.
-  if (IoctlLocked(VIDIOC_QUERYBUF, &device_buffer) < 0) {
-    HAL_LOGE("QUERYBUF fails: %s", strerror(errno));
-    // Return buffer index.
-    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
-    buffers_[index].active = false;
-    return -ENODEV;
-  }
-
-  // Setup our request context and fill in the user pointer field.
-  RequestContext* request_context;
-  void* data;
-  {
-    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
-    request_context = &buffers_[index];
-    request_context->camera_buffer->SetDataSize(device_buffer.length);
-    request_context->camera_buffer->Reset();
-    request_context->camera_buffer->SetFourcc(format_->v4l2_pixel_format());
-    request_context->camera_buffer->SetWidth(format_->width());
-    request_context->camera_buffer->SetHeight(format_->height());
-    request_context->request = request;
-    data = request_context->camera_buffer->GetData();
-  }
-  (void)data;
-
-  // Pass the buffer to the camera.
-  if (IoctlLocked(VIDIOC_QBUF, &device_buffer) < 0) {
-    HAL_LOGE("QBUF fails: %s", strerror(errno));
-    return -ENODEV;
-  }
-
-  // Mark the buffer as in flight.
-  std::lock_guard<std::mutex> guard(buffer_queue_lock_);
-  request_context->active = true;
-
-  return 0;
+  HAL_LOGE("Cannot enqueue buffer: stream is already full.");
+  return -ENODEV;
 }
 
 int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
   if (!format_) {
-    HAL_LOGV(
-        "Format not set, so stream can't be on, "
-        "so no buffers available for dequeueing");
     return -EAGAIN;
   }
-
   {
-    // Do not spin: wait for a frame (the fd is non-blocking).
+    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+    if (queue_order_.empty()) return -EAGAIN;
+  }
+  {
     struct pollfd pfd;
     pfd.fd = device_fd_.get();
     pfd.events = POLLIN;
@@ -715,27 +666,44 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
   buffer.memory = V4L2_MEMORY_MMAP;
   int res = IoctlLocked(VIDIOC_DQBUF, &buffer);
   if (res) {
-    if (errno == EAGAIN) {
-      // Expected failure.
-      return -EAGAIN;
-    } else {
-      // Unexpected failure.
-      HAL_LOGE("DQBUF fails: %s", strerror(errno));
-      return -ENODEV;
-    }
+    if (errno == EAGAIN) return -EAGAIN;
+    HAL_LOGE("DQBUF fails: %s", strerror(errno));
+    return -ENODEV;
   }
 
   std::lock_guard<std::mutex> guard(buffer_queue_lock_);
-  RequestContext* request_context = &buffers_[buffer.index];
-
+  if (queue_order_.empty() || buffer.index >= maps_.size()) {
+    v4l2_buffer again = buffer;
+    IoctlLocked(VIDIOC_QBUF, &again);
+    return -EAGAIN;
+  }
+  int slot = queue_order_.front();
+  queue_order_.pop_front();
+  RequestContext* request_context = &buffers_[slot];
+  {
+    arc::AllocatedFrameBuffer* cb = request_context->camera_buffer.get();
+    cb->SetDataSize(maps_[buffer.index].second);
+    cb->Reset();
+    cb->SetFourcc(format_->v4l2_pixel_format());
+    cb->SetWidth(format_->width());
+    cb->SetHeight(format_->height());
+    memcpy(cb->GetData(), maps_[buffer.index].first,
+           std::min<size_t>(maps_[buffer.index].second, cb->GetBufferSize()));
+  }
+  {
+    // Give the buffer straight back so the driver never runs dry.
+    v4l2_buffer again;
+    memset(&again, 0, sizeof(again));
+    again.type = format_->type();
+    again.index = buffer.index;
+    again.memory = V4L2_MEMORY_MMAP;
+    if (IoctlLocked(VIDIOC_QUERYBUF, &again) < 0 ||
+        IoctlLocked(VIDIOC_QBUF, &again) < 0) {
+      HAL_LOGE("re-QBUF fails: %s", strerror(errno));
+    }
+  }
   if (request) {
     *request = request_context->request;
-  }
-  if (buffer.index < maps_.size()) {
-    size_t n = std::min<size_t>(maps_[buffer.index].second,
-                                request_context->camera_buffer->GetBufferSize());
-    memcpy(request_context->camera_buffer->GetData(),
-           maps_[buffer.index].first, n);
   }
 
   // One sensor frame feeds every output buffer of the request (lt02wifi).
@@ -746,9 +714,13 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
         &request_context->request->output_buffers[i];
     uint32_t fourcc =
         StreamFormat::HalToV4L2PixelFormat(stream_buffer->stream->format);
+    const bool is_blob = stream_buffer->stream->format == HAL_PIXEL_FORMAT_BLOB;
+    // BLOB buffers are ANDROID_JPEG_MAX_SIZE bytes (6000000, see
+    // v4l2_metadata_factory.cpp), the others use the sensor frame length.
     arc::GrallocFrameBuffer output_frame(
         *stream_buffer->buffer, stream_buffer->stream->width,
-        stream_buffer->stream->height, fourcc, buffer.length,
+        stream_buffer->stream->height, fourcc,
+        is_blob ? 6000000 : maps_[buffer.index].second,
         stream_buffer->stream->usage);
     res = output_frame.Map();
     if (res) {
@@ -758,6 +730,14 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
     res = cached_frame.Convert(request_context->request->settings,
                                &output_frame);
     if (res) HAL_LOGE("Convert of output %u failed: %d", i, res);
+    if (is_blob) {
+      // camera3 wants a jpeg blob trailer at the very end of the buffer.
+      camera3_jpeg_blob_t blob;
+      blob.jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
+      blob.jpeg_size = output_frame.GetDataSize();
+      memcpy(output_frame.GetData() + 6000000 - sizeof(blob), &blob,
+             sizeof(blob));
+    }
   }
 
   request_context->request.reset();
@@ -772,27 +752,37 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
 int V4L2Wrapper::WarmUpIfNeeded(int frames) {
   if (!needs_warmup_ || !format_ || buffers_.empty()) return 0;
   needs_warmup_ = false;
-  int res = StreamOn();
-  if (res) return res;
-  for (int i = 0; i < frames; i++) {
+  // vb2 only starts the sensor once min_buffers (3) are queued: queue all.
+  int n = buffers_.size();
+  std::deque<int> ord;
+  auto qbuf = [&](int i) {
     v4l2_buffer b;
     memset(&b, 0, sizeof(b));
     b.type = format_->type();
     b.memory = V4L2_MEMORY_MMAP;
-    b.index = 0;
+    b.index = i;
     if (IoctlLocked(VIDIOC_QUERYBUF, &b) < 0) return -ENODEV;
     if (IoctlLocked(VIDIOC_QBUF, &b) < 0) {
       HAL_LOGE("warm-up QBUF fails: %s", strerror(errno));
       return -ENODEV;
     }
+    ord.push_back(i);
+    return 0;
+  };
+  int first = 1;
+  auto dqbuf = [&](int* idx) {
     struct pollfd pfd;
     pfd.fd = device_fd_.get();
     pfd.events = POLLIN;
     pfd.revents = 0;
-    if (poll(&pfd, 1, 3000) <= 0) {
-      HAL_LOGE("warm-up: no frame %d", i);
+    int to = first ? 12000 : 3000;  // sensor start takes ~5 s
+    first = 0;
+    int pr = poll(&pfd, 1, to);
+    if (pr <= 0) {
+      HAL_LOGE("warm-up: no frame");
       return -ENODEV;
     }
+    v4l2_buffer b;
     memset(&b, 0, sizeof(b));
     b.type = format_->type();
     b.memory = V4L2_MEMORY_MMAP;
@@ -800,7 +790,23 @@ int V4L2Wrapper::WarmUpIfNeeded(int frames) {
       HAL_LOGE("warm-up DQBUF fails: %s", strerror(errno));
       return -ENODEV;
     }
+    *idx = b.index;
+    ord.erase(std::remove(ord.begin(), ord.end(), (int)b.index), ord.end());
+    return 0;
+  };
+  for (int i = 0; i < n; i++) {
+    if (qbuf(i)) return -ENODEV;
   }
+  int res = StreamOn();
+  if (res) return res;
+  int idx;
+  for (int i = 0; i < frames; i++) {
+    if (dqbuf(&idx) || qbuf(idx)) { StreamOff(); return -ENODEV; }
+  }
+  // All buffers stay queued (the driver stalls if it is drained); requests
+  // pick them up from queue_order_.
+  std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+  queue_order_.clear();
   return 0;
 }
 

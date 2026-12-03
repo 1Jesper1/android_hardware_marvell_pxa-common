@@ -391,6 +391,11 @@ int V4L2Camera::setupStreams(camera3_stream_configuration_t* stream_config) {
     return -ENODEV;
   }
 
+  {
+    int w = device_->WarmUpIfNeeded(4);
+    if (w) HAL_LOGE("Warm-up at configure failed: %d", w);
+  }
+
   // Sanity check.
   if (max_buffers < 1) {
     HAL_LOGE("Setting format resulted in an invalid maximum of %u buffers.",
