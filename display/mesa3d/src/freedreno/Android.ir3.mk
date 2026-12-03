@@ -62,7 +62,8 @@ LOCAL_GENERATED_SOURCES += $(addprefix $(intermediates)/, \
 	$(ir3_GENERATED_FILES))
 
 ir3_lexer_deps := \
-	$(MESA_TOP)/src/freedreno/ir3/ir3_lexer.l
+	$(MESA_TOP)/src/freedreno/ir3/ir3_lexer.l \
+	$(LEX) $(M4)
 
 ir3_nir_imul_deps := \
 	$(MESA_TOP)/src/freedreno/ir3/ir3_nir_imul.py \
@@ -73,7 +74,8 @@ ir3_nir_trig_deps := \
 	$(MESA_TOP)/src/compiler/nir/nir_algebraic.py
 
 ir3_parser_deps := \
-	$(MESA_TOP)/src/freedreno/ir3/ir3_parser.y
+	$(MESA_TOP)/src/freedreno/ir3/ir3_parser.y \
+	$(BISON) $(BISON_DATA) $(M4)
 
 $(intermediates)/ir3/ir3_lexer.c: $(ir3_lexer_deps)
 	@mkdir -p $(dir $@)

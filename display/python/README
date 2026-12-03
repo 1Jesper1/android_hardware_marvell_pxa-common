@@ -1,0 +1,8 @@
+Build-time Python modules for the Mesa code generators (mesa3d/*.mk run them
+through MESA_PYTHON2/MESA_PYTHON3). LineageOS 20.0 runs build scripts with the
+prebuilt py3-cmd (Python 3.10), which has no Mako.
+
+Copied unchanged from Ubuntu 20.04 python3-mako 1.1.0 (MIT) and
+python3-markupsafe 1.1.0 (BSD-3-Clause, pure-Python fallback only; the C
+speedups .so was left out). Licences: */LICENSE.debian-copyright.
+Not installed on the device.

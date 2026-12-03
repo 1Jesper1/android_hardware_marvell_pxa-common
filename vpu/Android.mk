@@ -30,6 +30,7 @@ LOCAL_SHARED_LIBRARIES := \
     libmedia_omx \
     libstagefright_foundation \
     libstagefright_omx \
+    libstagefright_softomx \
     libui \
     libutils
 

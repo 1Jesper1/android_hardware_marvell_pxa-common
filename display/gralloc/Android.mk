@@ -53,6 +53,6 @@ LOCAL_CFLAGS := \
 	-Wcast-align \
 	-Wno-unused-parameter
 
-LOCAL_CPPFLAGS := -std=c++14
+# (no -std=c++14: Android 13 libutils headers need the default C++17+)
 
 include $(BUILD_SHARED_LIBRARY)

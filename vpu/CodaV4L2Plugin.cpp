@@ -1993,7 +1993,10 @@ protected:
         }
     }
 
-    OMX_ERRORTYPE setConfig(OMX_INDEXTYPE index, const OMX_PTR params) override {
+    // Android 13: SimpleSoftOMXComponent::setConfig is private; components
+    // override internalSetConfig instead (called from the handler thread).
+    OMX_ERRORTYPE internalSetConfig(OMX_INDEXTYPE index, const OMX_PTR params,
+                                    bool *frameConfig) override {
         switch (static_cast<int>(index)) {
             case OMX_IndexConfigVideoIntraVOPRefresh: {
                 const auto *intra =
@@ -2020,7 +2023,7 @@ protected:
                 return OMX_ErrorNone;
             }
             default:
-                return SimpleSoftOMXComponent::setConfig(index, params);
+                return SimpleSoftOMXComponent::internalSetConfig(index, params, frameConfig);
         }
     }
 

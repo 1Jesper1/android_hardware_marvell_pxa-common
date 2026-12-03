@@ -21,6 +21,6 @@ LOCAL_SHARED_LIBRARIES := \
 	libutils
 
 LOCAL_CFLAGS := -Wall -Werror -Wno-unused-parameter
-LOCAL_CPPFLAGS := -std=c++14
+# (no -std=c++14: Android 13 libutils/libhidl headers need the default C++17+)
 
 include $(BUILD_EXECUTABLE)
