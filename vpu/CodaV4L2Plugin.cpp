@@ -997,10 +997,10 @@ void appendAsAnnexB(const uint8_t *data, size_t size, std::vector<uint8_t> *out)
 }
 
 const CodecProfileLevel kAvcDecProfileLevels[] = {
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel4},
-    {OMX_VIDEO_AVCProfileConstrainedBaseline, OMX_VIDEO_AVCLevel4},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel4},
-    {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel4},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel51},
+    {OMX_VIDEO_AVCProfileConstrainedBaseline, OMX_VIDEO_AVCLevel51},
+    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel51},
+    {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel51},
 };
 
 const CodecProfileLevel kMpeg4DecProfileLevels[] = {
