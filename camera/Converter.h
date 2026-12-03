@@ -271,7 +271,8 @@ void bgr_to_yuyv(uint8_t *dst, int dstStride, uint8_t *src, int srcStride, int w
  *  converts an input image in the YUYV format into a jpeg image and puts
  * it in a memory buffer.
  */
-int yuyv_to_jpeg(uint8_t* src, uint8_t* dst, int maxsize, int srcwidth, int srcheight, int srcstride, int quality);
+int yuyv_to_jpeg(uint8_t* src, uint8_t* dst, int maxsize, int srcwidth, int srcheight, int srcstride, int quality,
+                 int rotation = 0);
 
 
 #endif

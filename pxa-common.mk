@@ -43,8 +43,7 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.hardware.hwcomposer=pxa988 \
     ro.hardware.egl=mesa \
     ro.opengles.version=131072 \
-    debug.hwui.renderer=opengl \
-    debug.sf.latch_unsignaled=1
+    debug.hwui.renderer=opengl
 
 # Audio HAL (TinyALSA PXA-88PM805)
 PRODUCT_PACKAGES += \
