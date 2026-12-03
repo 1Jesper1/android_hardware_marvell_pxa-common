@@ -67,6 +67,10 @@ static struct sensor_t s_sensor_list[] = {
     },
 };
 
+/* Set at open. Without the accelerometer the HAL reports an empty list: failing
+ * to open makes the service crash-loop and system_server wait for it forever. */
+static bool s_have_accel;
+
 static int64_t get_boottime_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_BOOTTIME, &ts);
@@ -325,7 +329,7 @@ static int pxa_get_sensors_list(struct sensors_module_t *module,
                                 struct sensor_t const **list) {
     (void)module;
     *list = s_sensor_list;
-    return sizeof(s_sensor_list) / sizeof(s_sensor_list[0]);
+    return s_have_accel ? sizeof(s_sensor_list) / sizeof(s_sensor_list[0]) : 0;
 }
 
 static int pxa_open_sensors(const struct hw_module_t *module, const char *id,
@@ -347,11 +351,9 @@ static int pxa_open_sensors(const struct hw_module_t *module, const char *id,
     pthread_cond_init(&ctx->cond, &attr);
     pthread_condattr_destroy(&attr);
 
-    int ret = find_bma255_device(ctx);
-    if (ret < 0) {
-        pxa_close(&ctx->device.common);
-        return ret;
-    }
+    s_have_accel = find_bma255_device(ctx) == 0;
+    if (!s_have_accel)
+        ALOGW("No accelerometer, reporting no sensors");
 
     ctx->device.common.tag = HARDWARE_DEVICE_TAG;
     ctx->device.common.version = SENSORS_DEVICE_API_VERSION_1_3;
