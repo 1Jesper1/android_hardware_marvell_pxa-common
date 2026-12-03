@@ -32,6 +32,8 @@ include $(WPA_SUPPL_DIR)/wpa_supplicant/android.config
 
 include $(CLEAR_VARS)
 LOCAL_MODULE := lib_driver_cmd_pxa988
+# wpa_supplicant is CFI-built; its indirect calls into this lib must pass the CFI check
+LOCAL_SANITIZE := cfi
 LOCAL_MODULE_TAGS := optional
 LOCAL_PROPRIETARY_MODULE := true
 LOCAL_SRC_FILES := wpa_supplicant_lib/driver_cmd_nl80211.c
