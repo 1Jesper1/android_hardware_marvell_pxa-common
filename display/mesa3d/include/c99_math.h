@@ -120,7 +120,9 @@ exp2(double d)
  * signbit() is a macro on Linux.  Not available on Windows.
  */
 #ifndef signbit
+#ifndef __cplusplus
 #define signbit(x) ((x) < 0.0f)
+#endif
 #endif
 
 
