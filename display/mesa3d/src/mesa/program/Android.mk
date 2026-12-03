@@ -63,13 +63,13 @@ LOCAL_SRC_FILES := \
 LOCAL_GENERATED_SOURCES := \
 	$(addprefix $(intermediates)/program/,$(generated_sources_basenames))
 
-$(intermediates)/program/program_parse.tab.c: $(LOCAL_PATH)/program_parse.y
+$(intermediates)/program/program_parse.tab.c: $(LOCAL_PATH)/program_parse.y $(BISON) $(BISON_DATA) $(M4)
 	$(mesa_local-y-to-c-and-h)
 
 $(intermediates)/program/program_parse.tab.h: $(intermediates)/program/program_parse.tab.c
 	@
 
-$(intermediates)/program/lex.yy.c: $(LOCAL_PATH)/program_lexer.l
+$(intermediates)/program/lex.yy.c: $(LOCAL_PATH)/program_lexer.l $(LEX) $(M4)
 	$(local-l-to-c)
 
 LOCAL_C_INCLUDES := \

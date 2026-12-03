@@ -42,8 +42,10 @@ MESA_DRI_MODULE_UNSTRIPPED_PATH := $(TARGET_OUT_SHARED_LIBRARIES_UNSTRIPPED)/$(M
 MESA_DRI_LDFLAGS := -Wl,--build-id=sha1
 
 MESA_COMMON_MK := $(MESA_TOP)/Android.common.mk
-MESA_PYTHON2 := python
-MESA_PYTHON3 := python3
+# LineageOS 20.0: build scripts run on the prebuilt py3-cmd, which needs
+# Mako from ../python (Python 2 is not available to the build).
+MESA_PYTHON2 := PYTHONPATH=$(MESA_TOP)/../python python3
+MESA_PYTHON3 := PYTHONPATH=$(MESA_TOP)/../python python3
 ifeq ($(filter 5 6 7 8 9 10, $(MESA_ANDROID_MAJOR_VERSION)),)
 MESA_LEX     := M4=$(M4) $(LEX)
 else
