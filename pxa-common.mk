@@ -8,14 +8,12 @@ PRODUCT_PACKAGES += \
 # Power HAL (cpufreq-dt schedutil)
 PRODUCT_PACKAGES += \
     power.pxa988 \
-    android.hardware.power@1.0-impl \
-    android.hardware.power@1.0-service
+    android.hardware.power-service.example \
 
 # Thermal HAL (DROTS cpu-thermal + battery)
 PRODUCT_PACKAGES += \
     thermal.pxa988 \
-    android.hardware.thermal@1.0-impl \
-    android.hardware.thermal@1.0-service
+    android.hardware.thermal-service.example \
 
 # Memtrack HAL
 PRODUCT_PACKAGES += \
@@ -28,7 +26,7 @@ PRODUCT_PACKAGES += \
     hwcomposer.pxa988 \
     android.hardware.graphics.allocator@2.0-impl \
     android.hardware.graphics.allocator@2.0-service \
-    android.hardware.graphics.mapper@2.0-impl \
+    android.hardware.graphics.mapper@2.0-impl-2.1 \
     android.hardware.graphics.composer@2.1-service \
     libGLES_mesa \
     gallium_dri \
@@ -46,9 +44,9 @@ PRODUCT_PACKAGES += \
     audio.primary.pxa988 \
     audio.usb.default \
     audio.r_submix.default \
-    android.hardware.audio@4.0-impl \
-    android.hardware.audio@2.0-service \
-    android.hardware.audio.effect@4.0-impl
+    android.hardware.audio@6.0-impl \
+    android.hardware.audio.service \
+    android.hardware.audio.effect@6.0-impl
 
 # Wi-Fi (mwifiex_sdio nl80211) & Bluetooth (btmrvl_sdio HCI_CHANNEL_USER)
 PRODUCT_PACKAGES += \
