@@ -241,6 +241,37 @@ bool V4L2Camera::enqueueRequestBuffers() {
     return true;
   }
 
+  // Switch between preview and still size when the request needs it.
+  {
+    bool wants_still = false;
+    for (const auto& ob : request->output_buffers) {
+      if (ob.stream->format == HAL_PIXEL_FORMAT_BLOB) wants_still = true;
+    }
+    const StreamFormat* want =
+        (wants_still && still_format_) ? still_format_.get()
+                                       : preview_format_.get();
+    if (want && !device_->FormatMatches(*want)) {
+      for (int i = 0; i < 600 && device_->GetInFlightBufferCount() != 0; i++) {
+        usleep(5000);
+      }
+      std::lock_guard<std::mutex> guard(in_flight_lock_);
+      uint32_t mb = 0;
+      int r = device_->StreamOff();
+      if (!r) r = device_->SetFormat(*want, &mb);
+      if (r) {
+        HAL_LOGE("Switching device format failed: %d", r);
+        completeRequest(request, r);
+        return true;
+      }
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> guard(in_flight_lock_);
+    int w = device_->WarmUpIfNeeded(4);
+    if (w) HAL_LOGE("Warm-up failed: %d", w);
+  }
+
   // Actually enqueue the buffer for capture.
   res = device_->EnqueueRequest(request);
   if (res) {
@@ -322,37 +353,28 @@ int V4L2Camera::setupStreams(camera3_stream_configuration_t* stream_config) {
   }
   in_flight_buffer_count_ = 0;
 
-  // stream_config should have been validated; assume at least 1 stream.
+  // lt02wifi: several streams of different size/format are fed from one
+  // sensor frame. The device runs at the largest non-JPEG size (preview) and is
+  // switched to the JPEG size for requests that carry a BLOB buffer.
   camera3_stream_t* stream = stream_config->streams[0];
-  int format = stream->format;
-  uint32_t width = stream->width;
-  uint32_t height = stream->height;
-
-  if (stream_config->num_streams > 1) {
-    // TODO(b/29939583):  V4L2 doesn't actually support more than 1
-    // stream at a time. If not all streams are the same format
-    // and size, error. Note that this means the HAL is not spec-compliant.
-    // Technically, this error should be thrown during validation, but
-    // since it isn't a spec-valid error validation isn't set up to check it.
-    for (uint32_t i = 1; i < stream_config->num_streams; ++i) {
-      stream = stream_config->streams[i];
-      if (stream->format != format || stream->width != width ||
-          stream->height != height) {
-        HAL_LOGE(
-            "V4L2 only supports 1 stream configuration at a time "
-            "(stream 0 is format %d, width %u, height %u, "
-            "stream %d is format %d, width %u, height %u).",
-            format,
-            width,
-            height,
-            i,
-            stream->format,
-            stream->width,
-            stream->height);
-        return -EINVAL;
-      }
+  const camera3_stream_t* big = nullptr;
+  const camera3_stream_t* blob = nullptr;
+  for (uint32_t i = 0; i < stream_config->num_streams; ++i) {
+    camera3_stream_t* s = stream_config->streams[i];
+    if (s->format == HAL_PIXEL_FORMAT_BLOB) {
+      if (!blob || s->width * s->height > blob->width * blob->height) blob = s;
+    } else if (!big || s->width * s->height > big->width * big->height) {
+      big = s;
     }
   }
+  if (!big) big = blob;
+  uint32_t width = big->width;
+  uint32_t height = big->height;
+  int format = big->format;
+  preview_format_.reset(new StreamFormat(format, width, height));
+  still_format_.reset(blob ? new StreamFormat(blob->format, blob->width,
+                                              blob->height)
+                           : nullptr);
 
   // Ensure the stream is off.
   int res = device_->StreamOff();

@@ -104,6 +104,8 @@ class V4L2Camera : public default_camera_hal::Camera {
   std::condition_variable requests_available_;
   std::condition_variable buffers_in_flight_;
 
+  std::unique_ptr<StreamFormat> preview_format_;
+  std::unique_ptr<StreamFormat> still_format_;
   int32_t max_input_streams_;
   std::array<int, 3> max_output_streams_;  // {raw, non-stalling, stalling}.
 

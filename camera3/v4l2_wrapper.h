@@ -88,12 +88,16 @@ class V4L2Wrapper {
   virtual int DequeueRequest(
       std::shared_ptr<default_camera_hal::CaptureRequest>* request);
   virtual int GetInFlightBufferCount();
+  // lt02wifi: true if the device is already set to |f| (see V4L2Camera).
+  bool FormatMatches(const StreamFormat& f);
+  int WarmUpIfNeeded(int frames);
 
  private:
   // Constructor is private to allow failing on bad input.
   // Use NewV4L2Wrapper instead.
   V4L2Wrapper(const std::string device_path);
   int input_ = 0;
+  bool needs_warmup_ = true;
 
   // Connect or disconnect to the device. Access by creating/destroying
   // a V4L2Wrapper::Connection object.
@@ -150,6 +154,9 @@ class V4L2Wrapper {
   // |buffers_.size()| will always be the maximum number of buffers this device
   // can handle in its current format.
   std::vector<RequestContext> buffers_;
+  // MMAP mappings of the device buffers (index == buffers_ index).
+  std::vector<std::pair<void*, size_t>> maps_;
+  void UnmapBuffers();
 
   friend class Connection;
   friend class V4L2WrapperMock;
