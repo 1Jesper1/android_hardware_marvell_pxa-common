@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -48,6 +50,32 @@ struct sockaddr_hci {
 };
 
 namespace {
+
+/*
+ * LE emulation. The SD8787 is a BR/EDR (BT 3.0) controller without LE, but the Android 13
+ * stack sends LE commands unconditionally at start-up and asserts on their error status.
+ * Answer the LE commands that complete with Command Complete here: success, zeroed return
+ * parameters (LE Rand: random bytes). The stack then sees LE with no features, no buffers
+ * and empty lists; the LMP feature bits still say "no LE". Other LE commands (Command Status
+ * ones such as LE Create Connection) still go to the chip and fail there.
+ */
+static int le_return_len(uint16_t ocf) {
+    switch (ocf) {
+        case 0x001: case 0x005: case 0x006: case 0x008: case 0x009: case 0x00A: case 0x00B:
+        case 0x00C: case 0x00E: case 0x010: case 0x011: case 0x012: case 0x014: case 0x024:
+        case 0x027: case 0x028: case 0x029: case 0x02D: case 0x02E: case 0x031: case 0x04E:
+        case 0x074:
+            return 0;
+        case 0x007: case 0x00F: case 0x02A: return 1;   /* adv tx power, FAL size, RL size */
+        case 0x022: case 0x04B: return 2;               /* set data length, read tx power */
+        case 0x002: return 3;                           /* read buffer size v1 */
+        case 0x023: return 4;                           /* read suggested default data length */
+        case 0x060: return 6;                           /* read buffer size v2 */
+        case 0x003: case 0x01C: case 0x018: case 0x02F: return 8; /* features, states, rand, max len */
+        case 0x017: return 16;                          /* encrypt */
+        default: return -1;
+    }
+}
 
 using android::sp;
 using android::hardware::Return;
@@ -134,6 +162,9 @@ public:
         }
 
         hci_fd_ = fd;
+        if (inject_pipe_[0] < 0 && pipe2(inject_pipe_, O_NONBLOCK | O_CLOEXEC) < 0) {
+            ALOGE("pipe2 failed: %s", strerror(errno));
+        }
         running_.store(true);
         reader_thread_ = std::thread(&PxaBluetoothHci::reader_loop, this);
 
@@ -143,6 +174,21 @@ public:
     }
 
     Return<void> sendHciCommand(const hidl_vec<uint8_t>& command) override {
+        if (command.size() >= 3) {
+            uint16_t opcode = command[0] | (command[1] << 8);
+            int len = (opcode >> 10) == 0x08 ? le_return_len(opcode & 0x3ff) : -1;
+            /* Read/Write LE Host Support (0x0C6C/0x0C6D) are unknown to a BR/EDR-only chip */
+            if (opcode == 0x0c6c) len = 2;
+            if (opcode == 0x0c6d) len = 0;
+            if (len >= 0) {
+                std::vector<uint8_t> ev = {0x0e, static_cast<uint8_t>(4 + len), 0x01,
+                                           command[0], command[1], 0x00 /* success */};
+                ev.resize(6 + len, 0);
+                if ((opcode & 0x3ff) == 0x018) arc4random_buf(ev.data() + 6, len);
+                inject_event(std::move(ev));
+                return Void();
+            }
+        }
         send_h4_packet(H4_TYPE_COMMAND, command);
         return Void();
     }
@@ -164,6 +210,33 @@ public:
     }
 
 private:
+    void inject_event(std::vector<uint8_t> ev) {
+        {
+            std::lock_guard<std::mutex> lock(inject_lock_);
+            inject_queue_.push_back(std::move(ev));
+        }
+        uint8_t one = 1;
+        if (inject_pipe_[1] >= 0 && write(inject_pipe_[1], &one, 1) < 0) {
+            ALOGW("inject wake failed: %s", strerror(errno));
+        }
+    }
+
+    void deliver_injected(const sp<IBluetoothHciCallbacks>& cb) {
+        uint8_t drain[64];
+        while (read(inject_pipe_[0], drain, sizeof(drain)) > 0) {
+        }
+        std::deque<std::vector<uint8_t>> q;
+        {
+            std::lock_guard<std::mutex> lock(inject_lock_);
+            q.swap(inject_queue_);
+        }
+        for (auto& ev : q) {
+            hidl_vec<uint8_t> pkt;
+            pkt.setToExternal(ev.data(), ev.size());
+            if (cb) cb->hciEventReceived(pkt);
+        }
+    }
+
     void close_locked() {
         running_.store(false);
         if (hci_fd_ >= 0) {
@@ -174,6 +247,11 @@ private:
         if (reader_thread_.joinable()) {
             reader_thread_.join();
         }
+        for (int& f : inject_pipe_) {
+            if (f >= 0) ::close(f);
+            f = -1;
+        }
+        inject_queue_.clear();
         cb_ = nullptr;
     }
 
@@ -203,13 +281,17 @@ private:
             if (fd < 0) {
                 break;
             }
-            struct pollfd pfd = {fd, POLLIN, 0};
-            int pret = poll(&pfd, 1, 500);
+            struct pollfd pfds[2] = {{fd, POLLIN, 0}, {inject_pipe_[0], POLLIN, 0}};
+            int pret = poll(pfds, 2, 500);
+            struct pollfd& pfd = pfds[0];
             if (pret < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
                 break;
+            }
+            if (pret > 0 && (pfds[1].revents & POLLIN)) {
+                deliver_injected(cb_);
             }
             if (pret == 0 || !(pfd.revents & POLLIN)) {
                 continue;
@@ -246,6 +328,9 @@ private:
 
     std::mutex lock_;
     std::mutex write_lock_;
+    std::mutex inject_lock_;
+    std::deque<std::vector<uint8_t>> inject_queue_;
+    int inject_pipe_[2] = {-1, -1};
     int hci_fd_ = -1;
     std::atomic<bool> running_{false};
     std::thread reader_thread_;
