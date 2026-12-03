@@ -3,9 +3,7 @@
 
 # Lights HAL (vx5b3d-backlight)
 PRODUCT_PACKAGES += \
-    lights.pxa988 \
-    android.hardware.light@2.0-impl \
-    android.hardware.light@2.0-service
+    android.hardware.light-service.lineage
 
 # Power HAL (cpufreq-dt schedutil)
 PRODUCT_PACKAGES += \
@@ -22,8 +20,7 @@ PRODUCT_PACKAGES += \
 # Memtrack HAL
 PRODUCT_PACKAGES += \
     memtrack.pxa988 \
-    android.hardware.memtrack@1.0-impl \
-    android.hardware.memtrack@1.0-service
+    android.hardware.memtrack-service.example
 
 # Graphics & Display (gralloc.pxa988 + hwcomposer.pxa988 + Mesa3D)
 PRODUCT_PACKAGES += \
@@ -55,7 +52,7 @@ PRODUCT_PACKAGES += \
 
 # Wi-Fi (mwifiex_sdio nl80211) & Bluetooth (btmrvl_sdio HCI_CHANNEL_USER)
 PRODUCT_PACKAGES += \
-    android.hardware.wifi@1.0-service \
+    android.hardware.wifi-service \
     wificond \
     wpa_supplicant \
     hostapd \
