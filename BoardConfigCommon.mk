@@ -15,9 +15,9 @@ BOARD_GPU_DRIVERS := etnaviv kmsro
 BOARD_WLAN_DEVICE := emulator
 # Linux rfkill state: 1 = unblocked, 0 = soft-blocked. Let the Android Wi-Fi
 # HAL toggle the SD8777 radio as it starts and stops the interface.
-WIFI_DRIVER_STATE_CTRL_PARAM := /sys/class/rfkill/rfkill0/state
-WIFI_DRIVER_STATE_ON := 1
-WIFI_DRIVER_STATE_OFF := 0
+WIFI_DRIVER_STATE_CTRL_PARAM := "/sys/class/rfkill/rfkill0/state"
+WIFI_DRIVER_STATE_ON := "1"
+WIFI_DRIVER_STATE_OFF := "0"
 BOARD_WPA_SUPPLICANT_DRIVER := NL80211
 BOARD_WPA_SUPPLICANT_PRIVATE_LIB := lib_driver_cmd_pxa988
 WPA_SUPPLICANT_VERSION := VER_0_8_X
