@@ -128,33 +128,11 @@ static ssize_t pxa_get_cooling_devices(thermal_module_t *module,
     return 0;
 }
 
-static int pxa_close_thermal(struct hw_device_t *dev)
-{
-    free(dev);
-    return 0;
-}
 
-static int pxa_open_thermal(const struct hw_module_t *module, const char *name,
-                            struct hw_device_t **device)
-{
-    if (strcmp(name, THERMAL_HARDWARE_MODULE_ID) != 0)
-        return -EINVAL;
 
-    struct hw_device_t *dev = calloc(1, sizeof(*dev));
-    if (!dev)
-        return -ENOMEM;
-
-    dev->tag = HARDWARE_DEVICE_TAG;
-    dev->version = HARDWARE_DEVICE_API_VERSION(0, 1);
-    dev->module = (struct hw_module_t *)module;
-    dev->close = pxa_close_thermal;
-
-    *device = dev;
-    return 0;
-}
-
+/* No open(): the thermal 1.0 impl would treat the opened hw_device_t as the module. */
 static struct hw_module_methods_t pxa_thermal_methods = {
-    .open = pxa_open_thermal,
+    .open = NULL,
 };
 
 thermal_module_t HAL_MODULE_INFO_SYM = {
