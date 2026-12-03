@@ -18,6 +18,8 @@
 #define LOG_TAG "V4L2Wrapper"
 
 #include "v4l2_wrapper.h"
+#include <poll.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <fcntl.h>
@@ -127,6 +129,7 @@ void V4L2Wrapper::Disconnect() {
     return;
   }
 
+  UnmapBuffers();
   device_fd_.reset(-1);  // Includes close().
   format_.reset();
   {
@@ -173,6 +176,7 @@ int V4L2Wrapper::StreamOff() {
 
   int32_t type = format_->type();
   int res = IoctlLocked(VIDIOC_STREAMOFF, &type);
+  needs_warmup_ = true;
   // Calling STREAMOFF releases all queued buffers back to the user.
   // No buffers in flight.
   if (res < 0) {
@@ -565,6 +569,7 @@ int V4L2Wrapper::SetFormat(const StreamFormat& desired_format,
     return res;
   }
   *result_max_buffers = buffers_.size();
+  needs_warmup_ = true;
   return 0;
 }
 
@@ -572,8 +577,9 @@ int V4L2Wrapper::RequestBuffers(uint32_t num_requested) {
   v4l2_requestbuffers req_buffers;
   memset(&req_buffers, 0, sizeof(req_buffers));
   req_buffers.type = format_->type();
-  req_buffers.memory = V4L2_MEMORY_USERPTR;
+  req_buffers.memory = V4L2_MEMORY_MMAP;
   req_buffers.count = num_requested;
+  UnmapBuffers();
 
   int res = IoctlLocked(VIDIOC_REQBUFS, &req_buffers);
   // Calling REQBUFS releases all queued buffers back to the user.
@@ -588,7 +594,30 @@ int V4L2Wrapper::RequestBuffers(uint32_t num_requested) {
     return -ENODEV;
   }
   buffers_.resize(req_buffers.count);
+  for (uint32_t i = 0; i < req_buffers.count; i++) {
+    v4l2_buffer qb;
+    memset(&qb, 0, sizeof(qb));
+    qb.type = format_->type();
+    qb.memory = V4L2_MEMORY_MMAP;
+    qb.index = i;
+    if (IoctlLocked(VIDIOC_QUERYBUF, &qb) < 0) {
+      HAL_LOGE("QUERYBUF(mmap) fails: %s", strerror(errno));
+      return -ENODEV;
+    }
+    void* p = mmap(nullptr, qb.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   device_fd_.get(), qb.m.offset);
+    if (p == MAP_FAILED) {
+      HAL_LOGE("mmap of buffer %u fails: %s", i, strerror(errno));
+      return -ENODEV;
+    }
+    maps_.push_back({p, qb.length});
+  }
   return 0;
+}
+
+void V4L2Wrapper::UnmapBuffers() {
+  for (auto& m : maps_) munmap(m.first, m.second);
+  maps_.clear();
 }
 
 int V4L2Wrapper::EnqueueRequest(
@@ -622,6 +651,7 @@ int V4L2Wrapper::EnqueueRequest(
   v4l2_buffer device_buffer;
   memset(&device_buffer, 0, sizeof(device_buffer));
   device_buffer.type = format_->type();
+  device_buffer.memory = V4L2_MEMORY_MMAP;
   device_buffer.index = index;
 
   // Use QUERYBUF to ensure our buffer/device is in good shape,
@@ -648,7 +678,7 @@ int V4L2Wrapper::EnqueueRequest(
     request_context->request = request;
     data = request_context->camera_buffer->GetData();
   }
-  device_buffer.m.userptr = reinterpret_cast<unsigned long>(data);
+  (void)data;
 
   // Pass the buffer to the camera.
   if (IoctlLocked(VIDIOC_QBUF, &device_buffer) < 0) {
@@ -671,10 +701,18 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
     return -EAGAIN;
   }
 
+  {
+    // Do not spin: wait for a frame (the fd is non-blocking).
+    struct pollfd pfd;
+    pfd.fd = device_fd_.get();
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 10) <= 0) return -EAGAIN;
+  }
   v4l2_buffer buffer;
   memset(&buffer, 0, sizeof(buffer));
   buffer.type = format_->type();
-  buffer.memory = V4L2_MEMORY_USERPTR;
+  buffer.memory = V4L2_MEMORY_MMAP;
   int res = IoctlLocked(VIDIOC_DQBUF, &buffer);
   if (res) {
     if (errno == EAGAIN) {
@@ -690,49 +728,84 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
   std::lock_guard<std::mutex> guard(buffer_queue_lock_);
   RequestContext* request_context = &buffers_[buffer.index];
 
-  // Lock the camera stream buffer for painting.
-  const camera3_stream_buffer_t* stream_buffer =
-      &request_context->request->output_buffers[0];
-  uint32_t fourcc =
-      StreamFormat::HalToV4L2PixelFormat(stream_buffer->stream->format);
-
   if (request) {
     *request = request_context->request;
   }
-
-  // Note that the device buffer length is passed to the output frame. If the
-  // GrallocFrameBuffer does not have support for the transformation to
-  // |fourcc|, it will assume that the amount of data to lock is based on
-  // |buffer.length|, otherwise it will use the ImageProcessor::ConvertedSize.
-  arc::GrallocFrameBuffer output_frame(
-      *stream_buffer->buffer, stream_buffer->stream->width,
-      stream_buffer->stream->height, fourcc, buffer.length,
-      stream_buffer->stream->usage);
-  res = output_frame.Map();
-  if (res) {
-    HAL_LOGE("Failed to map output frame.");
-    request_context->request.reset();
-    return -EINVAL;
+  if (buffer.index < maps_.size()) {
+    size_t n = std::min<size_t>(maps_[buffer.index].second,
+                                request_context->camera_buffer->GetBufferSize());
+    memcpy(request_context->camera_buffer->GetData(),
+           maps_[buffer.index].first, n);
   }
-  if (request_context->camera_buffer->GetFourcc() == fourcc &&
-      request_context->camera_buffer->GetWidth() ==
-          stream_buffer->stream->width &&
-      request_context->camera_buffer->GetHeight() ==
-          stream_buffer->stream->height) {
-    // If no format conversion needs to be applied, directly copy the data over.
-    memcpy(output_frame.GetData(), request_context->camera_buffer->GetData(),
-           request_context->camera_buffer->GetDataSize());
-  } else {
-    // Perform the format conversion.
-    arc::CachedFrame cached_frame;
-    cached_frame.SetSource(request_context->camera_buffer.get(), 0);
-    cached_frame.Convert(request_context->request->settings, &output_frame);
+
+  // One sensor frame feeds every output buffer of the request (lt02wifi).
+  arc::CachedFrame cached_frame;
+  cached_frame.SetSource(request_context->camera_buffer.get(), 0);
+  for (uint32_t i = 0; i < request_context->request->output_buffers.size(); i++) {
+    const camera3_stream_buffer_t* stream_buffer =
+        &request_context->request->output_buffers[i];
+    uint32_t fourcc =
+        StreamFormat::HalToV4L2PixelFormat(stream_buffer->stream->format);
+    arc::GrallocFrameBuffer output_frame(
+        *stream_buffer->buffer, stream_buffer->stream->width,
+        stream_buffer->stream->height, fourcc, buffer.length,
+        stream_buffer->stream->usage);
+    res = output_frame.Map();
+    if (res) {
+      HAL_LOGE("Failed to map output frame %u.", i);
+      continue;
+    }
+    res = cached_frame.Convert(request_context->request->settings,
+                               &output_frame);
+    if (res) HAL_LOGE("Convert of output %u failed: %d", i, res);
   }
 
   request_context->request.reset();
   // Mark the buffer as not in flight.
   request_context->active = false;
   return 0;
+}
+
+// The sensor delivers stale/black frames after a stream start or mode change:
+// run a few frames through buffer 0 and drop them (caller holds the
+// camera's in-flight lock so the dequeue thread stays out).
+int V4L2Wrapper::WarmUpIfNeeded(int frames) {
+  if (!needs_warmup_ || !format_ || buffers_.empty()) return 0;
+  needs_warmup_ = false;
+  int res = StreamOn();
+  if (res) return res;
+  for (int i = 0; i < frames; i++) {
+    v4l2_buffer b;
+    memset(&b, 0, sizeof(b));
+    b.type = format_->type();
+    b.memory = V4L2_MEMORY_MMAP;
+    b.index = 0;
+    if (IoctlLocked(VIDIOC_QUERYBUF, &b) < 0) return -ENODEV;
+    if (IoctlLocked(VIDIOC_QBUF, &b) < 0) {
+      HAL_LOGE("warm-up QBUF fails: %s", strerror(errno));
+      return -ENODEV;
+    }
+    struct pollfd pfd;
+    pfd.fd = device_fd_.get();
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 3000) <= 0) {
+      HAL_LOGE("warm-up: no frame %d", i);
+      return -ENODEV;
+    }
+    memset(&b, 0, sizeof(b));
+    b.type = format_->type();
+    b.memory = V4L2_MEMORY_MMAP;
+    if (IoctlLocked(VIDIOC_DQBUF, &b) < 0) {
+      HAL_LOGE("warm-up DQBUF fails: %s", strerror(errno));
+      return -ENODEV;
+    }
+  }
+  return 0;
+}
+
+bool V4L2Wrapper::FormatMatches(const StreamFormat& f) {
+  return format_ && f.width() == format_->width() && f.height() == format_->height();
 }
 
 int V4L2Wrapper::GetInFlightBufferCount() {
