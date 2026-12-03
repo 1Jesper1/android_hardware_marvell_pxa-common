@@ -13,7 +13,8 @@ PRODUCT_PACKAGES += \
 # Thermal HAL (DROTS cpu-thermal + battery)
 PRODUCT_PACKAGES += \
     thermal.pxa988 \
-    android.hardware.thermal-service.example \
+    android.hardware.thermal@1.0-impl \
+    android.hardware.thermal@1.0-service \
 
 # Memtrack HAL
 PRODUCT_PACKAGES += \
