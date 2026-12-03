@@ -51,14 +51,14 @@ int wpa_driver_nl80211_driver_cmd(void *priv, char *cmd, char *buf, size_t buf_l
 		   os_strcasecmp(cmd, "LINKSPEED") == 0) {
 		struct wpa_signal_info sig;
 
-		if (nl80211_get_link_signal(drv, &sig) < 0)
+		if (wpa_driver_nl80211_ops.signal_poll(priv, &sig) < 0)
 			return -1;
 		if (os_strcasecmp(cmd, "RSSI") == 0) {
 			ret = os_snprintf(buf, buf_len, "%s rssi %d\n",
-					  bss->ifname, sig.current_signal);
+					  bss->ifname, sig.data.signal);
 		} else {
-			ret = os_snprintf(buf, buf_len, "LinkSpeed %d\n",
-					  sig.current_txrate / 1000);
+			ret = os_snprintf(buf, buf_len, "LinkSpeed %lu\n",
+					  sig.data.current_tx_rate / 1000);
 		}
 		if (os_snprintf_error(buf_len, ret))
 			return -1;

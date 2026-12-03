@@ -27,6 +27,8 @@ LOCAL_SHARED_LIBRARIES := \
 	libaudioutils \
 	libexpat \
 
+LOCAL_HEADER_LIBRARIES := libhardware_headers libaudio_system_headers
+
 LOCAL_SRC_FILES := \
 	audio_hw.c \
 	audio_route.c
