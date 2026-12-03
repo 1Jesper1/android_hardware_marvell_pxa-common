@@ -74,8 +74,12 @@ PRODUCT_PACKAGES += \
 PRODUCT_PACKAGES += \
     libstagefrighthw
 
-# Camera HAL (V4L2 SR200PC20M rear camera via marvell-ccic)
+# Camera HAL (V4L2 SR200PC20M rear camera via marvell-ccic). It is HAL1, which
+# Android 13 (LineageOS 20.0) no longer supports, so it is only built when the
+# device sets PXA_COMMON_HAS_CAMERA := true (needs a HAL3 port first).
+ifeq ($(PXA_COMMON_HAS_CAMERA),true)
 PRODUCT_PACKAGES += \
     camera.pxa988 \
     android.hardware.camera.provider@2.4-impl \
     android.hardware.camera.provider@2.4-service
+endif
