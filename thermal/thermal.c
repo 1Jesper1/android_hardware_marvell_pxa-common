@@ -49,7 +49,9 @@ static ssize_t pxa_get_temperatures(thermal_module_t *module,
 
     if (count < size) {
         float temp_c = 0.0f;
-        if (read_millidegrees(CPU_TEMP_PATH, &temp_c) == 0) {
+        if (read_millidegrees(CPU_TEMP_PATH, &temp_c) != 0)
+            temp_c = UNKNOWN_TEMPERATURE;
+        {
             list[count].type = DEVICE_TEMPERATURE_CPU;
             list[count].name = "cpu-thermal";
             list[count].current_value = temp_c;
@@ -62,7 +64,9 @@ static ssize_t pxa_get_temperatures(thermal_module_t *module,
 
     if (count < size) {
         float temp_c = 0.0f;
-        if (read_millidegrees(BATTERY_TEMP_PATH, &temp_c) == 0) {
+        if (read_millidegrees(BATTERY_TEMP_PATH, &temp_c) != 0)
+            temp_c = UNKNOWN_TEMPERATURE;
+        {
             list[count].type = DEVICE_TEMPERATURE_BATTERY;
             list[count].name = "battery";
             list[count].current_value = temp_c;
