@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Converted from wifi/Android.mk (Android 17 no longer sees Make-defined modules from Soong).
+
+cc_library_static {
+    name: "libwifi-hal-emu",
+    proprietary: true,
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    local_include_dirs: ["hal"],
+    srcs: [
+        "hal/halstate.cpp",
+        "hal/info.cpp",
+        "hal/interface.cpp",
+        "hal/netlink.cpp",
+        "hal/netlinkmessage.cpp",
+        "hal/wifi_hal.cpp",
+    ],
+    shared_libs: ["liblog"],
+    header_libs: [
+        "libcutils_headers",
+        "libhardware_legacy_headers",
+    ],
+}
+
+cc_library_static {
+    name: "lib_driver_cmd_pxa988",
+    proprietary: true,
+    // wpa_supplicant is CFI-built; its indirect calls into this lib must pass the CFI check
+    sanitize: {
+        cfi: true,
+    },
+    srcs: ["wpa_supplicant_lib/driver_cmd_nl80211.c"],
+    include_dirs: [
+        "external/wpa_supplicant_8/src",
+        "external/wpa_supplicant_8/src/common",
+        "external/wpa_supplicant_8/src/drivers",
+        "external/wpa_supplicant_8/src/l2_packet",
+        "external/wpa_supplicant_8/src/utils",
+        "external/wpa_supplicant_8/src/wps",
+        "external/wpa_supplicant_8/wpa_supplicant",
+        "external/libnl/include",
+    ],
+    cflags: [
+        "-DANDROID_P2P",
+        "-DCONFIG_DRIVER_NL80211",
+        "-DCONFIG_ANDROID_LOG",
+        "-DCONFIG_P2P",
+        "-Wno-unused-parameter",
+        "-Wno-macro-redefined",
+    ],
+    shared_libs: [
+        "libc",
+        "libcutils",
+    ],
+}
