@@ -746,7 +746,7 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
     pthread_mutex_unlock(&adev->lock);
 
     str_parms_destroy(parms);
-    return ret;
+    return 0; /* ret is the str_parms_get_str length; non-zero maps to -ENODATA via HIDL */
 }
 
 static char *out_get_parameters(const struct audio_stream *stream __unused, const char *keys __unused)
@@ -1056,7 +1056,7 @@ static int in_set_parameters(struct audio_stream *stream, const char *kvpairs)
     pthread_mutex_unlock(&adev->lock);
 
     str_parms_destroy(parms);
-    return ret;
+    return 0; /* see out_set_parameters */
 }
 
 static char * in_get_parameters(const struct audio_stream *stream __unused,
