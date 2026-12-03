@@ -170,6 +170,7 @@ int GrallocFrameBuffer::Map() {
     buffer_size_ = ImageProcessor::GetConvertedSize(fourcc_, width_, height_);
   }
 
+  if (fourcc_ == V4L2_PIX_FMT_JPEG) buffer_size_ = device_buffer_length_;
   is_mapped_ = true;
   return 0;
 }

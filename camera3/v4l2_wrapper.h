@@ -22,6 +22,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <deque>
 #include <vector>
 
 #include <android-base/unique_fd.h>
@@ -98,6 +99,8 @@ class V4L2Wrapper {
   V4L2Wrapper(const std::string device_path);
   int input_ = 0;
   bool needs_warmup_ = true;
+  // Buffers currently queued in the driver, in driver (= completion) order.
+  std::deque<int> queue_order_;
 
   // Connect or disconnect to the device. Access by creating/destroying
   // a V4L2Wrapper::Connection object.
