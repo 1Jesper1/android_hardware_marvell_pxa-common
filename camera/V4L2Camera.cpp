@@ -60,7 +60,17 @@ int V4L2Camera::Open (const char *device)
 
     memset(videoIn, 0, sizeof (struct vdIn));
 
-    if ((fd = open(device, O_RDWR)) == -1) {
+    /* "/dev/videoN:I" selects V4L2 input I (one input per sensor) */
+    char node[64];
+    int input = 0;
+    snprintf(node, sizeof(node), "%s", device);
+    char* sep = strchr(node, ':');
+    if (sep) {
+        *sep = '\0';
+        input = atoi(sep + 1);
+    }
+
+    if ((fd = open(node, O_RDWR)) == -1) {
         ALOGE("ERROR opening V4L interface %s: %s", device, strerror(errno));
         return -1;
     }
@@ -79,6 +89,12 @@ int V4L2Camera::Open (const char *device)
 
     if (!(videoIn->cap.capabilities & V4L2_CAP_STREAMING)) {
         ALOGE("Capture device does not support streaming i/o");
+        return -1;
+    }
+
+    if (ioctl(fd, VIDIOC_S_INPUT, &input) < 0) {
+        ALOGE("Cannot select input %d: %s", input, strerror(errno));
+        Close();
         return -1;
     }
 

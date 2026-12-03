@@ -130,9 +130,12 @@ bool CameraHardware::PowerOn()
 
     // Wait until the camera is recognized or timed out
     int timeOut = 500;
+    char node[64];
+    snprintf(node, sizeof(node), "%s", mVideoDevice);
+    node[strcspn(node, ":")] = '\0';
     do {
         // Try to open the video capture device
-        handle = ::open(mVideoDevice,O_RDWR);
+        handle = ::open(node,O_RDWR);
         if (handle >= 0)
             break;
         // Wait a bit
@@ -209,6 +212,8 @@ CameraHardware::CameraHardware(const hw_module_t* module, char* devLocation) :
         mMsgEnabled(0),
         mCurrentPreviewFrame(0),
         mCurrentRecordingFrame(0),
+        mPreviewGeneration(0),
+        mStopPreviewPending(false),
         mCameraPowerFile(0)
 {
     //Store the video device location
@@ -461,6 +466,7 @@ bool CameraHardware::PreviewThread::threadLoop()
 status_t CameraHardware::startPreviewLocked()
 {
     ALOGD("CameraHardware::startPreviewLocked");
+    mStopPreviewPending = false;
 
     if (mPreviewThread != 0) {
         ALOGD("CameraHardware::startPreviewLocked: preview already running");
@@ -546,12 +552,18 @@ status_t CameraHardware::startPreview()
 void CameraHardware::stopPreviewLocked()
 {
     ALOGD("CameraHardware::stopPreviewLocked");
+    mStopPreviewPending = false;
 
     if (mPreviewThread != 0) {
         ALOGD("CameraHardware::stopPreviewLocked: stopping PreviewThread");
 
-        mPreviewThread->requestExitAndWait();
+        /* Do not wait for the thread: it may be inside a data callback, which
+         * only returns once our caller (stopPreview in the HIDL wrapper) has
+         * returned, so waiting here deadlocks while recording. We hold mLock,
+         * so the thread is not using the camera, and it will not again. */
+        mPreviewThread->requestExit();
         mPreviewThread.clear();
+        mPreviewGeneration++;
 
         ALOGD("CameraHardware::stopPreviewLocked: StopStreaming");
         camera.StopStreaming();
@@ -569,6 +581,14 @@ void CameraHardware::stopPreview()
     ALOGD("CameraHardware::stopPreview");
 
     Mutex::Autolock lock(mLock);
+
+    /* The app may stop the preview (leaving it) before it stops the recorder,
+     * which then waits for one more frame. Keep delivering frames until
+     * stopRecording. */
+    if (mRecordingEnabled && mPreviewThread != 0) {
+        mStopPreviewPending = true;
+        return;
+    }
     stopPreviewLocked();
 }
 
@@ -577,7 +597,7 @@ int CameraHardware::isPreviewEnabled()
     int enabled = 0;
     {
         Mutex::Autolock lock(mLock);
-        enabled = (mPreviewThread != 0);
+        enabled = (mPreviewThread != 0 && !mStopPreviewPending);
     }
     ALOGD("CameraHardware::isPreviewEnabled: %d", enabled);
 
@@ -623,6 +643,10 @@ void CameraHardware::stopRecording()
         Mutex::Autolock lock(mLock);
         if (mRecordingEnabled) {
             mRecordingEnabled = false;
+
+            if (mStopPreviewPending) {
+                stopPreviewLocked();
+            }
 
             // If something changed related to the starting or stopping of
             //  the recording process...
@@ -975,7 +999,7 @@ void CameraHardware::initDefaultParameters()
     p.set("preferred-preview-size-for-video", "640x480");
 
     // supported rotations
-    p.set("rotation-values","0");
+    p.set("rotation-values","0,90,180,270");
     p.set(CameraParameters::KEY_ROTATION,"0");
 
     // scenes modes
@@ -1306,6 +1330,9 @@ int CameraHardware::previewThread()
 
     bool record = false;
     bool preview = false;
+    int generation = 0;
+    camera_memory_t* previewHeap = NULL;
+    camera_memory_t* recordingHeap = NULL;
 
     // Get the current timestamp
     nsecs_t timestamp = systemTime(SYSTEM_TIME_MONOTONIC);
@@ -1314,6 +1341,13 @@ int CameraHardware::previewThread()
     //  So, if we fail to lock the mutex, just retry a bit later, but
     //  let the android thread end if requested!
     if (mLock.tryLock() == NO_ERROR) {
+
+        // A thread that was told to stop must not touch the camera any more
+        if (mPreviewThread == 0 || mPreviewThread->getTid() != gettid()) {
+            mLock.unlock();
+            return NO_ERROR;
+        }
+        generation = mPreviewGeneration;
 
         // If no raw preview buffer, we can't do anything...
         if (mRawPreviewBuffer == 0) {
@@ -1459,6 +1493,9 @@ int CameraHardware::previewThread()
         // Display the preview image
         fillPreviewWindow(rawBase, mRawPreviewWidth, mRawPreviewHeight);
 
+        previewHeap = mPreviewHeap;
+        recordingHeap = mRecordingHeap;
+
         // Release the lock
         mLock.unlock();
 
@@ -1471,13 +1508,13 @@ int CameraHardware::previewThread()
 
     // We must schedule the callbacks Outside the lock, or the caller
     //  could call us and cause a deadlock!
-    if (preview) {
-        mDataCb(CAMERA_MSG_PREVIEW_FRAME, mPreviewHeap, previewBufferIdx, NULL, mCallbackCookie);
+    if (preview && generation == mPreviewGeneration) {
+        mDataCb(CAMERA_MSG_PREVIEW_FRAME, previewHeap, previewBufferIdx, NULL, mCallbackCookie);
     }
 
-    if (record) {
+    if (record && generation == mPreviewGeneration) {
         // Record callback uses a timestamped frame
-        mDataCbTimestamp(timestamp, CAMERA_MSG_VIDEO_FRAME, mRecordingHeap, recBufferIdx, mCallbackCookie);
+        mDataCbTimestamp(timestamp, CAMERA_MSG_VIDEO_FRAME, recordingHeap, recBufferIdx, mCallbackCookie);
     }
 
     ALOGV("previewThread OK");
@@ -1729,6 +1766,11 @@ int CameraHardware::pictureThread()
             int stride = w << 1;
             int thresh = (w >> 4) * (h >> 4) * 12; // 5% of full range
 
+            /* The sensors deliver a few black or stale frames after stream
+             * start; two equal black frames would pass the check below. */
+            for (int i = 0; i < 4; i++)
+                camera.GrabRawFrame(mRawBuffer, (w * h << 1));
+
             while (maxFramesToWait > 0 && luminanceStableFor < 2) {
                 uint8_t* ptr = (uint8_t *)mRawBuffer;
 
@@ -1771,12 +1813,13 @@ int CameraHardware::pictureThread()
             if (mMsgEnabled & CAMERA_MSG_COMPRESSED_IMAGE) {
 
                 int quality = mParameters.getInt(CameraParameters::KEY_JPEG_QUALITY);
+                int rotation = mParameters.getInt(CameraParameters::KEY_ROTATION);
 
                 uint8_t* jpegBuff = (uint8_t*) malloc(mJpegPictureBufferSize);
                 if (jpegBuff) {
 
                     // Compress the raw captured image to our buffer
-                    int fileSize = yuyv_to_jpeg((uint8_t *)mRawBuffer, jpegBuff, mJpegPictureBufferSize, w, h, w << 1,quality);
+                    int fileSize = yuyv_to_jpeg((uint8_t *)mRawBuffer, jpegBuff, mJpegPictureBufferSize, w, h, w << 1,quality, rotation);
 
                     // Create a buffer with the exact compressed size
                     if (mJpegPictureHeap) {

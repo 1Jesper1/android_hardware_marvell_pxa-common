@@ -296,6 +296,8 @@ private:
     // only used from PreviewThread
     int                 mCurrentPreviewFrame;
     int                 mCurrentRecordingFrame;
+    volatile int mPreviewGeneration;
+    bool mStopPreviewPending;
 
     char*               mCameraPowerFile;
 
