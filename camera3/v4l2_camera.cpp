@@ -104,6 +104,9 @@ int V4L2Camera::connect() {
 void V4L2Camera::disconnect() {
   HAL_LOG_ENTER();
 
+  // The request thread may be inside the (several second) sensor warm-up, which
+  // uses the device format and buffers; closing under it crashed the provider.
+  std::lock_guard<std::mutex> guard(in_flight_lock_);
   connection_.reset();
 
   // TODO(b/29158098): Inform service of any flashes that are available again
