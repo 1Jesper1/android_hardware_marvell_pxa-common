@@ -161,6 +161,13 @@ public:
         if (mAvailable) {
             return true;
         }
+        // Off by default: on GC1000 rev 5037 the filter blit raises MMU faults
+        // and hangs the GPU during playback. The CPU NEON path is used instead.
+        char enable[PROPERTY_VALUE_MAX];
+        property_get("debug.coda.blit.enable", enable, "0");
+        if (strcmp(enable, "1") != 0) {
+            return false;
+        }
         mDrmFd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
         if (mDrmFd < 0) {
             ALOGW("Etna2dYuvBlitter: failed to open /dev/dri/renderD128: %s", strerror(errno));
