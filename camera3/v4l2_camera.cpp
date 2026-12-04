@@ -17,6 +17,7 @@
 //#define LOG_NDEBUG 0
 #define LOG_TAG "V4L2Camera"
 
+#include <unistd.h>
 #include "v4l2_camera.h"
 
 #include <cstdlib>
@@ -108,6 +109,8 @@ void V4L2Camera::disconnect() {
   // uses the device format and buffers; closing under it crashed the provider.
   std::lock_guard<std::mutex> guard(in_flight_lock_);
   connection_.reset();
+  // Buffers still queued at close never come back.
+  in_flight_buffer_count_ = 0;
 
   // TODO(b/29158098): Inform service of any flashes that are available again
   // because this camera is no longer in use.
@@ -315,6 +318,10 @@ bool V4L2Camera::dequeueRequestBuffers() {
       return true;
     }
   }
+
+  // lt02wifi: with buffers still counted as in flight, a stopped or closed
+  // device fails at once and this thread used a whole core. Back off first.
+  usleep(5000);
 
   if (res == -EAGAIN) {
     // EAGAIN just means nothing to dequeue right now.
