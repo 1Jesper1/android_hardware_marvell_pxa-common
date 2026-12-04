@@ -5,10 +5,10 @@
 PRODUCT_PACKAGES += \
     android.hardware.light-service.lineage
 
-# Power HAL (cpufreq-dt schedutil)
+# Power HAL (libperfmgr; the device provides vendor/etc/powerhint.json)
+PRODUCT_SOONG_NAMESPACES += hardware/lineage/interfaces/power-libperfmgr
 PRODUCT_PACKAGES += \
-    power.pxa988 \
-    android.hardware.power-service.example \
+    android.hardware.power-service.lineage-libperfmgr \
 
 # Thermal HAL (DROTS cpu-thermal + battery)
 PRODUCT_PACKAGES += \
