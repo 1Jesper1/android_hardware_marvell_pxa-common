@@ -22,7 +22,6 @@ LOCAL_PATH := $(call my-dir)
 v4l2_shared_libs := \
   libbase \
   libchrome \
-  libcamera_client \
   libcamera_metadata \
   libcutils \
   libexif \
@@ -30,14 +29,18 @@ v4l2_shared_libs := \
   liblog \
   libsync \
   libutils \
+  libui \
+  libgralloctypes \
+  libjpeg \
 
 v4l2_static_libs := \
   libyuv_static \
-  libjpeg_static_ndk \
+  android.hardware.camera.common-helper \
 
 v4l2_cflags := -fno-short-enums -Wall -Wextra -fvisibility=hidden -DHAVE_JPEG
 
-v4l2_c_includes := $(call include-path-for, camera) \
+# compat/: camera/CameraMetadata.h from the vendor helper (libcamera_client is not for vendor)
+v4l2_c_includes := $(LOCAL_PATH)/compat $(call include-path-for, camera) \
   external/libyuv/files/include \
 
 v4l2_src_files := \
