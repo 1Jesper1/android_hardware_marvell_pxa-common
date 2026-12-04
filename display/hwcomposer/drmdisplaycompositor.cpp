@@ -790,7 +790,11 @@ out:
       if (prev_out_fence_.get() >= 0)
         sync_wait(prev_out_fence_.get(), 50);
       commit_out_fence = -1;
-      ret = drmModeAtomicCommit(drm_->fd(), pset, flags, drm_);
+      // lt02wifi: the previous flip can still be pending after that wait. A
+      // blocking commit waits for it in the kernel instead of dropping the
+      // frame (seen as flicker).
+      ret = drmModeAtomicCommit(drm_->fd(), pset,
+                                flags & ~DRM_MODE_ATOMIC_NONBLOCK, drm_);
     }
     if (ret) {
       if (test_only)
