@@ -447,7 +447,11 @@ etna_resource_create_modifiers(struct pipe_screen *pscreen,
 static void
 etna_resource_changed(struct pipe_screen *pscreen, struct pipe_resource *prsc)
 {
-   etna_resource(prsc)->seqno++;
+   /* Multi-planar imports (YV12/I420) chain one resource per plane through
+    * ->next, and callers only pass the first one. Mark every plane, otherwise
+    * the chroma texture shadows are never refreshed and colour lags behind. */
+   for (; prsc; prsc = prsc->next)
+      etna_resource(prsc)->seqno++;
 }
 
 static void
