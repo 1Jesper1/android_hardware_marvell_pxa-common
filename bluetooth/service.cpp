@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include <android-base/properties.h>
 #include <android/hardware/bluetooth/1.0/IBluetoothHci.h>
 #include <android/hardware/bluetooth/1.0/IBluetoothHciCallbacks.h>
 #include <hidl/HidlTransportSupport.h>
@@ -59,6 +60,10 @@ namespace {
  * and empty lists; the LMP feature bits still say "no LE". Other LE commands (Command Status
  * ones such as LE Create Connection) still go to the chip and fail there.
  */
+/* The SM-T110 (goyawifi) has an SD8777 with real LE: no emulation there. */
+static const bool kEmulateLe =
+        android::base::GetProperty("ro.product.vendor.device", "") != "goyawifi";
+
 static int le_return_len(uint16_t ocf) {
     switch (ocf) {
         case 0x001: case 0x005: case 0x006: case 0x008: case 0x009: case 0x00A: case 0x00B:
@@ -174,7 +179,7 @@ public:
     }
 
     Return<void> sendHciCommand(const hidl_vec<uint8_t>& command) override {
-        if (command.size() >= 3) {
+        if (kEmulateLe && command.size() >= 3) {
             uint16_t opcode = command[0] | (command[1] << 8);
             int len = (opcode >> 10) == 0x08 ? le_return_len(opcode & 0x3ff) : -1;
             /* Read/Write LE Host Support (0x0C6C/0x0C6D) are unknown to a BR/EDR-only chip */
