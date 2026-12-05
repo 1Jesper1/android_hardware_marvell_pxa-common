@@ -460,8 +460,16 @@ gpu_supports_texture_format(struct etna_screen *screen, uint32_t fmt,
    if (!supported)
       return false;
 
+   /* R8 is emulated with L8. Without HALTI0 the swizzle that zeroes G/B cannot
+    * be applied, so sampling returns (r,r,r,1) instead of (r,0,0,1). Allow it
+    * anyway: the YUV dma-buf import lowers YV12/I420 gralloc buffers (Codec2
+    * software decoders, e.g. VP9) to three R8 planes and reads only .r of
+    * each. Without this, eglCreateImageKHR fails for those buffers and
+    * SurfaceFlinger shows no video picture. GL_EXT_texture_rg stays off
+    * because RG8 still needs HALTI0. */
    if (texture_format_needs_swiz(format))
-      return VIV_FEATURE(screen, chipMinorFeatures1, HALTI0);
+      return VIV_FEATURE(screen, chipMinorFeatures1, HALTI0) ||
+             util_format_linear(format) == PIPE_FORMAT_R8_UNORM;
 
    return true;
 }
