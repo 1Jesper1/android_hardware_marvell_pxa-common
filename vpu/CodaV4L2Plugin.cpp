@@ -501,146 +501,103 @@ private:
 };
 
 /*
- * Fast BT.601 limited-range YUV420 (YU12) -> RGBA_8888 conversion for a row range.
- * Uses ARM NEON SIMD when available to process 16 pixels per iteration with
- * 8-byte U/V loads and 32-byte vst4_u8 burst stores to write-combined gralloc memory.
+ * BT.601 limited-range YUV420 (YU12) -> RGBA_8888 for a range of rows.
+ *
+ * The CAPTURE buffers are mapped uncached, where many small loads are slow, so
+ * each row pair is first copied into cached memory in 64-byte bursts and then
+ * converted there. Coefficients have 6 fraction bits so the math stays in 16 bits.
  */
+inline void burstCopy(uint8_t *dst, const uint8_t *src, size_t n) {
+#ifdef __ARM_NEON
+    for (; n >= 64; n -= 64) {
+        __asm__ volatile("vld1.8 {d0-d3}, [%[s]]!\n"
+                         "vld1.8 {d4-d7}, [%[s]]!\n"
+                         "vst1.8 {d0-d3}, [%[d]]!\n"
+                         "vst1.8 {d4-d7}, [%[d]]!\n"
+                         : [s] "+r"(src), [d] "+r"(dst)
+                         :
+                         : "q0", "q1", "q2", "q3", "memory");
+    }
+#endif
+    if (n) memcpy(dst, src, n);
+}
+
+// Convert two rows that share one chroma row; y1/d1 are null for a last odd row.
+void rowPairToRgba(const uint8_t *y0, const uint8_t *y1,
+                   const uint8_t *u, const uint8_t *v,
+                   uint8_t *d0, uint8_t *d1, size_t width) {
+    size_t col = 0;
+#ifdef __ARM_NEON
+    for (; col + 16 <= width; col += 16) {
+        const int16x8_t us = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(u + col / 2), vdup_n_u8(128)));
+        const int16x8_t vs = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(v + col / 2), vdup_n_u8(128)));
+        const int16x8_t rs = vmulq_n_s16(vs, 102);
+        const int16x8_t gs = vmlaq_n_s16(vmulq_n_s16(us, 25), vs, 52);
+        const int16x8_t bs = vmulq_n_s16(us, 129);
+        const int16x8x2_t r = vzipq_s16(rs, rs);
+        const int16x8x2_t g = vzipq_s16(gs, gs);
+        const int16x8x2_t b = vzipq_s16(bs, bs);
+        for (int line = 0; line < 2; ++line) {
+            const uint8_t *y = line ? y1 : y0;
+            uint8_t *d = line ? d1 : d0;
+            if (!y) break;
+            const uint8x16_t raw = vld1q_u8(y + col);
+            for (int half = 0; half < 2; ++half) {
+                const uint8x8_t part = half ? vget_high_u8(raw) : vget_low_u8(raw);
+                const int16x8_t c = vmulq_n_s16(
+                        vreinterpretq_s16_u16(vsubl_u8(part, vdup_n_u8(16))), 74);
+                uint8x8x4_t px;
+                px.val[0] = vqrshrun_n_s16(vqaddq_s16(c, r.val[half]), 6);
+                px.val[1] = vqrshrun_n_s16(vqsubq_s16(c, g.val[half]), 6);
+                px.val[2] = vqrshrun_n_s16(vqaddq_s16(c, b.val[half]), 6);
+                px.val[3] = vdup_n_u8(0xFF);
+                vst4_u8(d + (col + half * 8) * 4, px);
+            }
+        }
+    }
+#endif
+    auto clampU8 = [](int x) -> uint8_t {
+        return static_cast<uint8_t>(x < 0 ? 0 : (x > 255 ? 255 : x));
+    };
+    for (; col < width; ++col) {
+        const int us = u[col / 2] - 128;
+        const int vs = v[col / 2] - 128;
+        for (int line = 0; line < 2; ++line) {
+            const uint8_t *y = line ? y1 : y0;
+            uint8_t *d = line ? d1 : d0;
+            if (!y) break;
+            const int c = 74 * (y[col] - 16) + 32;
+            d[col * 4 + 0] = clampU8((c + 102 * vs) >> 6);
+            d[col * 4 + 1] = clampU8((c - 25 * us - 52 * vs) >> 6);
+            d[col * 4 + 2] = clampU8((c + 129 * us) >> 6);
+            d[col * 4 + 3] = 0xFF;
+        }
+    }
+}
+
 void yuv420ToRgba8888Slice(const uint8_t *srcY, const uint8_t *srcU, const uint8_t *srcV,
                            size_t srcYStride, size_t srcUVStride,
                            uint8_t *dstBase, size_t dstStride,
                            size_t width, size_t rowStart, size_t rowEnd) {
-    auto clampU8 = [](int v) -> uint8_t {
-        return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-    };
-
-#ifdef __ARM_NEON
-    const uint8x8_t vYBias = vdup_n_u8(16);
-    const int16x8_t vUVBias = vdupq_n_s16(128);
-    const int32x4_t vRound = vdupq_n_s32(128);
-    const uint8x8_t vAlpha = vdup_n_u8(0xFF);
-#endif
+    const size_t cw = (width + 1) / 2;
+    // Y rows and chroma rows start 64-byte aligned inside the staging buffer.
+    const size_t yStep = (width + 63) & ~static_cast<size_t>(63);
+    const size_t cStep = (cw + 63) & ~static_cast<size_t>(63);
+    std::vector<uint8_t> staging(2 * yStep + 2 * cStep);
+    uint8_t *sy0 = staging.data();
+    uint8_t *sy1 = sy0 + yStep;
+    uint8_t *su = sy1 + yStep;
+    uint8_t *sv = su + cStep;
 
     for (size_t row = rowStart; row < rowEnd; row += 2) {
-        const uint8_t *yRow0 = srcY + row * srcYStride;
-        const uint8_t *yRow1 = (row + 1 < rowEnd)
-                ? (srcY + (row + 1) * srcYStride)
-                : nullptr;
-        const uint8_t *uRow = srcU + (row >> 1) * srcUVStride;
-        const uint8_t *vRow = srcV + (row >> 1) * srcUVStride;
-        uint8_t *dRow0 = dstBase + row * dstStride;
-        uint8_t *dRow1 = yRow1 ? (dstBase + (row + 1) * dstStride) : nullptr;
-
-        size_t col = 0;
-#ifdef __ARM_NEON
-        for (; col + 16 <= width; col += 16) {
-            uint8x8_t u8Raw = vld1_u8(uRow + (col >> 1));
-            uint8x8_t v8Raw = vld1_u8(vRow + (col >> 1));
-            int16x8_t uSub = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8Raw)), vUVBias);
-            int16x8_t vSub = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8Raw)), vUVBias);
-
-            int16x4x2_t uDup0 = vzip_s16(vget_low_s16(uSub), vget_low_s16(uSub));
-            int16x4x2_t vDup0 = vzip_s16(vget_low_s16(vSub), vget_low_s16(vSub));
-            int16x4x2_t uDup1 = vzip_s16(vget_high_s16(uSub), vget_high_s16(uSub));
-            int16x4x2_t vDup1 = vzip_s16(vget_high_s16(vSub), vget_high_s16(vSub));
-
-            int32x4_t rAdd0 = vmulq_n_s32(vmovl_s16(vDup0.val[0]), 409);
-            int32x4_t rAdd1 = vmulq_n_s32(vmovl_s16(vDup0.val[1]), 409);
-            int32x4_t rAdd2 = vmulq_n_s32(vmovl_s16(vDup1.val[0]), 409);
-            int32x4_t rAdd3 = vmulq_n_s32(vmovl_s16(vDup1.val[1]), 409);
-
-            int32x4_t gAdd0 = vmlsq_n_s32(vmulq_n_s32(vmovl_s16(uDup0.val[0]), -100),
-                                          vmovl_s16(vDup0.val[0]), 208);
-            int32x4_t gAdd1 = vmlsq_n_s32(vmulq_n_s32(vmovl_s16(uDup0.val[1]), -100),
-                                          vmovl_s16(vDup0.val[1]), 208);
-            int32x4_t gAdd2 = vmlsq_n_s32(vmulq_n_s32(vmovl_s16(uDup1.val[0]), -100),
-                                          vmovl_s16(vDup1.val[0]), 208);
-            int32x4_t gAdd3 = vmlsq_n_s32(vmulq_n_s32(vmovl_s16(uDup1.val[1]), -100),
-                                          vmovl_s16(vDup1.val[1]), 208);
-
-            int32x4_t bAdd0 = vmulq_n_s32(vmovl_s16(uDup0.val[0]), 516);
-            int32x4_t bAdd1 = vmulq_n_s32(vmovl_s16(uDup0.val[1]), 516);
-            int32x4_t bAdd2 = vmulq_n_s32(vmovl_s16(uDup1.val[0]), 516);
-            int32x4_t bAdd3 = vmulq_n_s32(vmovl_s16(uDup1.val[1]), 516);
-
-            auto convert16 = [&](const uint8_t *yPtr, uint8_t *dPtr) {
-                uint8x16_t yRaw = vld1q_u8(yPtr);
-                int16x8_t ySubLo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(yRaw), vYBias));
-                int16x8_t ySubHi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(yRaw), vYBias));
-
-                int32x4_t c0 = vmlal_n_s16(vRound, vget_low_s16(ySubLo), 298);
-                int32x4_t c1 = vmlal_n_s16(vRound, vget_high_s16(ySubLo), 298);
-                int32x4_t c2 = vmlal_n_s16(vRound, vget_low_s16(ySubHi), 298);
-                int32x4_t c3 = vmlal_n_s16(vRound, vget_high_s16(ySubHi), 298);
-
-                uint8x8x4_t rgba0;
-                rgba0.val[0] = vqmovn_u16(vcombine_u16(
-                        vqshrun_n_s32(vaddq_s32(c0, rAdd0), 8),
-                        vqshrun_n_s32(vaddq_s32(c1, rAdd1), 8)));
-                rgba0.val[1] = vqmovn_u16(vcombine_u16(
-                        vqshrun_n_s32(vaddq_s32(c0, gAdd0), 8),
-                        vqshrun_n_s32(vaddq_s32(c1, gAdd1), 8)));
-                rgba0.val[2] = vqmovn_u16(vcombine_u16(
-                        vqshrun_n_s32(vaddq_s32(c0, bAdd0), 8),
-                        vqshrun_n_s32(vaddq_s32(c1, bAdd1), 8)));
-                rgba0.val[3] = vAlpha;
-                vst4_u8(dPtr, rgba0);
-
-                uint8x8x4_t rgba1;
-                rgba1.val[0] = vqmovn_u16(vcombine_u16(
-                        vqshrun_n_s32(vaddq_s32(c2, rAdd2), 8),
-                        vqshrun_n_s32(vaddq_s32(c3, rAdd3), 8)));
-                rgba1.val[1] = vqmovn_u16(vcombine_u16(
-                        vqshrun_n_s32(vaddq_s32(c2, gAdd2), 8),
-                        vqshrun_n_s32(vaddq_s32(c3, gAdd3), 8)));
-                rgba1.val[2] = vqmovn_u16(vcombine_u16(
-                        vqshrun_n_s32(vaddq_s32(c2, bAdd2), 8),
-                        vqshrun_n_s32(vaddq_s32(c3, bAdd3), 8)));
-                rgba1.val[3] = vAlpha;
-                vst4_u8(dPtr + 32, rgba1);
-            };
-            convert16(yRow0 + col, dRow0 + col * 4);
-            if (dRow1) {
-                convert16(yRow1 + col, dRow1 + col * 4);
-            }
-        }
-#endif
-        for (; col < width; col += 2) {
-            int u = static_cast<int>(uRow[col >> 1]) - 128;
-            int v = static_cast<int>(vRow[col >> 1]) - 128;
-            int rAdd = (409 * v + 128);
-            int gAdd = (-100 * u - 208 * v + 128);
-            int bAdd = (516 * u + 128);
-
-            int c00 = 298 * (static_cast<int>(yRow0[col]) - 16);
-            dRow0[col * 4 + 0] = clampU8((c00 + rAdd) >> 8);
-            dRow0[col * 4 + 1] = clampU8((c00 + gAdd) >> 8);
-            dRow0[col * 4 + 2] = clampU8((c00 + bAdd) >> 8);
-            dRow0[col * 4 + 3] = 0xFF;
-
-            if (col + 1 < width) {
-                int c01 = 298 * (static_cast<int>(yRow0[col + 1]) - 16);
-                dRow0[(col + 1) * 4 + 0] = clampU8((c01 + rAdd) >> 8);
-                dRow0[(col + 1) * 4 + 1] = clampU8((c01 + gAdd) >> 8);
-                dRow0[(col + 1) * 4 + 2] = clampU8((c01 + bAdd) >> 8);
-                dRow0[(col + 1) * 4 + 3] = 0xFF;
-            }
-
-            if (dRow1) {
-                int c10 = 298 * (static_cast<int>(yRow1[col]) - 16);
-                dRow1[col * 4 + 0] = clampU8((c10 + rAdd) >> 8);
-                dRow1[col * 4 + 1] = clampU8((c10 + gAdd) >> 8);
-                dRow1[col * 4 + 2] = clampU8((c10 + bAdd) >> 8);
-                dRow1[col * 4 + 3] = 0xFF;
-
-                if (col + 1 < width) {
-                    int c11 = 298 * (static_cast<int>(yRow1[col + 1]) - 16);
-                    dRow1[(col + 1) * 4 + 0] = clampU8((c11 + rAdd) >> 8);
-                    dRow1[(col + 1) * 4 + 1] = clampU8((c11 + gAdd) >> 8);
-                    dRow1[(col + 1) * 4 + 2] = clampU8((c11 + bAdd) >> 8);
-                    dRow1[(col + 1) * 4 + 3] = 0xFF;
-                }
-            }
-        }
+        const bool pair = row + 1 < rowEnd;
+        burstCopy(sy0, srcY + row * srcYStride, width);
+        if (pair) burstCopy(sy1, srcY + (row + 1) * srcYStride, width);
+        burstCopy(su, srcU + (row >> 1) * srcUVStride, cw);
+        burstCopy(sv, srcV + (row >> 1) * srcUVStride, cw);
+        uint8_t *d = dstBase + row * dstStride;
+        rowPairToRgba(sy0, pair ? sy1 : nullptr, su, sv, d, pair ? d + dstStride : nullptr,
+                      width);
     }
 }
 
