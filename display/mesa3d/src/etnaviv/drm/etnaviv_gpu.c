@@ -152,6 +152,22 @@ int etna_gpu_get_param(struct etna_gpu *gpu, enum etna_param_id param,
 		*value = get_param(dev, core, ETNA_GPU_NUM_VARYINGS);
 		return 0;
 
+	case ETNA_GPU_RESET_COUNT:
+	case ETNA_GPU_HANG_FENCE: {
+		struct drm_etnaviv_param req = {
+			.pipe = core,
+			.param = param == ETNA_GPU_RESET_COUNT ?
+				ETNAVIV_PARAM_LT02_RESET_COUNT :
+				ETNAVIV_PARAM_LT02_HANG_FENCE,
+		};
+
+		if (drmCommandWriteRead(dev->fd, DRM_ETNAVIV_GET_PARAM,
+					&req, sizeof(req)))
+			return -1;
+		*value = req.value;
+		return 0;
+	}
+
 	default:
 		ERROR_MSG("invalid param id: %d", param);
 		return -1;

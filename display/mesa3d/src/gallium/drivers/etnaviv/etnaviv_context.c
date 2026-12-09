@@ -49,6 +49,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 #include "util/hash_table.h"
+#include "util/log.h"
 #include "util/u_blitter.h"
 #include "util/u_draw.h"
 #include "util/u_helpers.h"
@@ -556,6 +557,17 @@ etna_flush_stream(struct pipe_context *pctx, struct pipe_fence_handle **fence,
    etna_cmd_stream_flush(ctx->stream, ctx->in_fence_fd,
                           (flags & PIPE_FLUSH_FENCE_FD) ? &out_fence_fd : NULL);
 
+   if (ctx->screen->has_reset_report) {
+      uint32_t ts = etna_cmd_stream_timestamp(ctx->stream);
+      unsigned last = (ctx->recent_fence_pos + ETNA_RECENT_FENCES - 1) %
+                      ETNA_RECENT_FENCES;
+      if (ts && ts != ctx->recent_fence[last]) {
+         ctx->recent_fence[ctx->recent_fence_pos] = ts;
+         ctx->recent_fence_pos = (ctx->recent_fence_pos + 1) %
+                                 ETNA_RECENT_FENCES;
+      }
+   }
+
    list_for_each_entry(struct etna_acc_query, aq, &ctx->active_acc_queries, node)
       etna_acc_query_resume(aq, ctx);
 
@@ -621,6 +633,35 @@ etna_context_force_flush(struct etna_cmd_stream *stream, void *priv)
 
 }
 
+/* LT02: the kernel drops only the submit that hung and runs every other
+ * pending submit again, so only the context that made the hung submit was
+ * affected: it reports a guilty reset, all others report no reset. */
+static enum pipe_reset_status
+etna_get_device_reset_status(struct pipe_context *pctx)
+{
+   struct etna_context *ctx = etna_context(pctx);
+   uint64_t count, fence;
+   enum pipe_reset_status status = PIPE_NO_RESET;
+
+   if (etna_gpu_get_param(ctx->screen->gpu, ETNA_GPU_RESET_COUNT, &count) ||
+       count == ctx->seen_reset_count)
+      return PIPE_NO_RESET;
+
+   if (!etna_gpu_get_param(ctx->screen->gpu, ETNA_GPU_HANG_FENCE, &fence)) {
+      for (unsigned i = 0; i < ETNA_RECENT_FENCES; i++) {
+         if (fence && ctx->recent_fence[i] == (uint32_t)fence) {
+            status = PIPE_GUILTY_CONTEXT_RESET;
+            break;
+         }
+      }
+   }
+   ctx->seen_reset_count = count;
+   if (status != PIPE_NO_RESET)
+      mesa_loge("etnaviv: GPU hang in this context (fence %u), context lost",
+                (unsigned)fence);
+   return status;
+}
+
 static void
 etna_set_debug_callback(struct pipe_context *pctx,
                         const struct pipe_debug_callback *cb)
@@ -683,6 +724,13 @@ etna_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    etna_reset_gpu_state(ctx);
 
    ctx->in_fence_fd = -1;
+
+   if (screen->has_reset_report) {
+      /* resets before this context existed are not its business */
+      etna_gpu_get_param(screen->gpu, ETNA_GPU_RESET_COUNT,
+                         &ctx->seen_reset_count);
+      pctx->get_device_reset_status = etna_get_device_reset_status;
+   }
 
    pctx->destroy = etna_context_destroy;
    pctx->draw_vbo = etna_draw_vbo;

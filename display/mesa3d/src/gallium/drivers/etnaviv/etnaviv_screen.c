@@ -271,6 +271,8 @@ etna_screen_get_param(struct pipe_screen *pscreen, enum pipe_cap param)
       return 0;
    case PIPE_CAP_UMA:
       return 1;
+   case PIPE_CAP_DEVICE_RESET_STATUS_QUERY:
+      return screen->has_reset_report;
    default:
       return u_pipe_screen_get_param_defaults(pscreen, param);
    }
@@ -998,6 +1000,12 @@ etna_screen_create(struct etna_device *dev, struct etna_gpu *gpu,
       DBG("could not get ETNA_GPU_REVISION");
       goto fail;
    }
+
+   /* LT02: GL robustness only with the kernel reset-report patch;
+    * ETNA_NO_ROBUSTNESS=1 (property mesa.etna.no.robustness=1) turns it off. */
+   screen->has_reset_report =
+      !etna_gpu_get_param(screen->gpu, ETNA_GPU_RESET_COUNT, &val) &&
+      !debug_get_bool_option("ETNA_NO_ROBUSTNESS", false);
    screen->revision = val;
 
    if (etna_gpu_get_param(screen->gpu, ETNA_GPU_FEATURES_0, &val)) {

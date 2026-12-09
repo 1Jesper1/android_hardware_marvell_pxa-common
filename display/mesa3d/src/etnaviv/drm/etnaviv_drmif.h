@@ -70,7 +70,11 @@ enum etna_param_id {
 	ETNA_GPU_BUFFER_SIZE               = 0x17,
 	ETNA_GPU_INSTRUCTION_COUNT         = 0x18,
 	ETNA_GPU_NUM_CONSTANTS             = 0x19,
-	ETNA_GPU_NUM_VARYINGS              = 0x1a
+	ETNA_GPU_NUM_VARYINGS              = 0x1a,
+
+	/* LT02: fail (no log) on kernels without the reset-report patch */
+	ETNA_GPU_RESET_COUNT               = 0x80,
+	ETNA_GPU_HANG_FENCE                = 0x81
 };
 
 /* bo flags: */

@@ -1682,6 +1682,12 @@ void st_init_extensions(struct pipe_screen *screen,
       extensions->ARB_texture_filter_anisotropic = GL_TRUE;
 
    extensions->KHR_robustness = extensions->ARB_robust_buffer_access_behavior;
+   /* LT02: GLES only needs reset notification for KHR/EXT_robustness;
+    * robust buffer access is only promised to contexts created with it.
+    * (ES 3.2 needs more than this, so the version is not affected.) */
+   if (api == API_OPENGLES2 &&
+       screen->get_param(screen, PIPE_CAP_DEVICE_RESET_STATUS_QUERY))
+      extensions->KHR_robustness = GL_TRUE;
 
    /* If we support ES 3.1, we support the ES3_1_compatibility ext. However
     * there's no clean way of telling whether we would support ES 3.1 from
