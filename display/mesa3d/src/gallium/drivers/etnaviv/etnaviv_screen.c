@@ -1003,10 +1003,12 @@ etna_screen_create(struct etna_device *dev, struct etna_gpu *gpu,
 
    /* LT02: GL robustness only with the kernel reset-report patch;
     * ETNA_NO_ROBUSTNESS=1 (property mesa.etna.no.robustness=1) turns it off. */
-   screen->has_reset_report =
-      !etna_gpu_get_param(screen->gpu, ETNA_GPU_RESET_COUNT, &val) &&
-      !debug_get_bool_option("ETNA_NO_ROBUSTNESS", false);
    screen->revision = val;
+
+   uint64_t reset_count;
+   screen->has_reset_report =
+      !etna_gpu_get_param(screen->gpu, ETNA_GPU_RESET_COUNT, &reset_count) &&
+      !debug_get_bool_option("ETNA_NO_ROBUSTNESS", false);
 
    if (etna_gpu_get_param(screen->gpu, ETNA_GPU_FEATURES_0, &val)) {
       DBG("could not get ETNA_GPU_FEATURES_0");
