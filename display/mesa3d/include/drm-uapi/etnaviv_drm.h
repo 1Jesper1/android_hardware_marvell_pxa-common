@@ -75,6 +75,10 @@ struct drm_etnaviv_timespec {
 #define ETNAVIV_PARAM_GPU_NUM_VARYINGS              0x1a
 #define ETNAVIV_PARAM_SOFTPIN_START_ADDR            0x1b
 
+/* LT02 private kernel params (kernel patch etnaviv-reset-report) */
+#define ETNAVIV_PARAM_LT02_RESET_COUNT              0x80
+#define ETNAVIV_PARAM_LT02_HANG_FENCE               0x81
+
 #define ETNA_MAX_PIPES 4
 
 struct drm_etnaviv_param {

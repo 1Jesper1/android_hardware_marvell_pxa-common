@@ -190,6 +190,12 @@ struct etna_context {
    } stats;
 
    struct pipe_debug_callback debug;
+
+   /* LT02 reset reporting: fence ids of this context's recent submits */
+#define ETNA_RECENT_FENCES 128
+   uint32_t recent_fence[ETNA_RECENT_FENCES];
+   unsigned recent_fence_pos;
+   uint64_t seen_reset_count;
    int in_fence_fd;
 
    /* list of accumulated HW queries */

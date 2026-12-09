@@ -86,6 +86,9 @@ struct etna_screen {
 
    uint32_t drm_version;
 
+   /* LT02: kernel reports GPU resets (ETNA_GPU_RESET_COUNT works) */
+   bool has_reset_report;
+
    struct etna_compiler *compiler;
    nir_shader_compiler_options options;
 };
