@@ -32,6 +32,10 @@
 #include "common.h"
 #include "stream_format.h"
 
+namespace arc {
+class CachedFrame;
+}  // namespace arc
+
 namespace v4l2_camera_hal {
 
 class V4L2Wrapper {
@@ -160,6 +164,9 @@ class V4L2Wrapper {
   // MMAP mappings of the device buffers (index == buffers_ index).
   std::vector<std::pair<void*, size_t>> maps_;
   void UnmapBuffers();
+  // Conversion state reused by DequeueRequest (only touched with the camera's
+  // in-flight lock held: DequeueRequest and SetFormat). Reset on format change.
+  std::unique_ptr<arc::CachedFrame> cached_frame_;
 
   friend class Connection;
   friend class V4L2WrapperMock;
