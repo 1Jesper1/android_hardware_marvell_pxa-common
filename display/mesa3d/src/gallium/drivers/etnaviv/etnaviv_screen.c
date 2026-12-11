@@ -207,7 +207,9 @@ etna_screen_get_param(struct pipe_screen *pscreen, enum pipe_cap param)
    case PIPE_CAP_MAX_VERTEX_BUFFERS:
       return screen->specs.stream_count;
    case PIPE_CAP_VERTEX_ELEMENT_INSTANCE_DIVISOR:
-      return VIV_FEATURE(screen, chipMinorFeatures4, HALTI2);
+      /* HALTI2+ has instanced draws and per-stream divisors in hardware.
+       * Older cores get one draw per instance, see etna_draw_instances(). */
+      return 1;
 
 
    /* Texturing. */

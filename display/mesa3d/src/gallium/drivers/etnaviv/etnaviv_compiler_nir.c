@@ -1047,6 +1047,37 @@ fill_vs_mystery(struct etna_shader_variant *v)
                              VIVS_VS_LOAD_BALANCING_D(0x0f);
 }
 
+/* The hardware has no texture size query and no explicit-gradient fetch
+ * (texture*GradEXT/ARB, nir_texop_txd). nir_lower_tex turns txd into txl
+ * with lod = log2(rho) and asks for the level 0 size with txs; answer that
+ * from the 1/width, 1/height uniforms that rect textures already use. */
+static bool
+etna_lower_txs(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_txs)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+
+   nir_ssa_def *scale =
+      nir_build_load_texture_rect_scaling(b, 32, nir_imm_int(b, tex->texture_index));
+   /* 1/(1/w) can come out just below w, round before the int conversion */
+   nir_ssa_def *size = nir_f2i32(b, nir_fadd_imm(b, nir_frcp(b, scale), 0.5));
+
+   nir_ssa_def *comp[4];
+   unsigned num = tex->dest.ssa.num_components;
+   for (unsigned i = 0; i < num; i++)
+      comp[i] = i < 2 ? nir_channel(b, size, i) : nir_imm_int(b, 1);
+
+   nir_ssa_def_rewrite_uses(&tex->dest.ssa, nir_vec(b, comp, num));
+   nir_instr_remove(instr);
+   return true;
+}
+
 bool
 etna_compile_shader_nir(struct etna_shader_variant *v)
 {
@@ -1111,7 +1142,12 @@ etna_compile_shader_nir(struct etna_shader_variant *v)
    NIR_PASS_V(s, nir_lower_regs_to_ssa);
    NIR_PASS_V(s, nir_lower_vars_to_ssa);
    NIR_PASS_V(s, nir_lower_indirect_derefs, nir_var_all, UINT32_MAX);
-   NIR_PASS_V(s, nir_lower_tex, &(struct nir_lower_tex_options) { .lower_txp = ~0u });
+   NIR_PASS_V(s, nir_lower_tex, &(struct nir_lower_tex_options) {
+      .lower_txp = ~0u,
+      .lower_txd = true,
+   });
+   NIR_PASS_V(s, nir_shader_instructions_pass, etna_lower_txs,
+              nir_metadata_block_index | nir_metadata_dominance, NULL);
    NIR_PASS_V(s, nir_lower_alu_to_scalar, etna_alu_to_scalar_filter_cb, specs);
    nir_lower_idiv_options idiv_options = {
       .imprecise_32bit_lowering = true,

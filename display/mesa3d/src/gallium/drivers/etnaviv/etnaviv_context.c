@@ -233,6 +233,79 @@ etna_get_fs(struct etna_context *ctx, struct etna_shader_key key)
    return true;
 }
 
+/* Vertex streams that have an instance divisor in the bound vertex elements. */
+static uint32_t
+etna_instanced_streams(const struct etna_context *ctx)
+{
+   const struct compiled_vertex_elements_state *ve = ctx->vertex_elements;
+   uint32_t mask = 0;
+
+   for (unsigned x = 0; x < ve->num_buffers; x++) {
+      if (ve->NFE_VERTEX_STREAMS_VERTEX_DIVISOR[x] &&
+          (ctx->vertex_buffer.enabled_mask & (1u << x)) &&
+          ctx->vertex_buffer.cvb[x].FE_VERTEX_STREAM_BASE_ADDR.bo)
+         mask |= 1u << x;
+   }
+
+   return mask;
+}
+
+static void
+etna_draw_one(struct etna_context *ctx, const struct pipe_draw_info *info,
+              const struct pipe_draw_start_count *draw, uint32_t draw_mode,
+              int prims)
+{
+   if (info->index_size)
+      etna_draw_indexed_primitives(ctx->stream, draw_mode, 0, prims, info->index_bias);
+   else
+      etna_draw_primitives(ctx->stream, draw_mode, draw->start, prims);
+}
+
+/* Instanced drawing before HALTI2: the FE has no instance counter and no
+ * vertex divisor, so issue one draw per instance. For every stream with a
+ * divisor, point the stream base at the element of this instance and use a
+ * stride of 0, so all vertices of the instance fetch the same element. This
+ * gives the same result as hardware instancing (WebGL1/ES2 shaders cannot
+ * read gl_InstanceID, PIPE_CAP_TGSI_INSTANCEID stays off), it only costs one
+ * draw command plus two stream states per instance. */
+static void
+etna_draw_instances(struct etna_context *ctx, const struct pipe_draw_info *info,
+                    const struct pipe_draw_start_count *draw, uint32_t draw_mode,
+                    int prims, uint32_t inst_mask)
+{
+   struct etna_vertexbuf_state *vbs = &ctx->vertex_buffer;
+   const struct compiled_vertex_elements_state *ve = ctx->vertex_elements;
+
+   for (unsigned i = 0; i < info->instance_count; i++) {
+      u_foreach_bit(x, inst_mask) {
+         const struct pipe_vertex_buffer *vb = &vbs->vb[x];
+         unsigned element = info->start_instance +
+                            i / ve->NFE_VERTEX_STREAMS_VERTEX_DIVISOR[x];
+
+         vbs->cvb[x].FE_VERTEX_STREAM_BASE_ADDR.offset =
+            vb->buffer_offset + element * vb->stride;
+         vbs->cvb[x].FE_VERTEX_STREAM_CONTROL =
+            FE_VERTEX_STREAM_CONTROL_VERTEX_STRIDE(0);
+      }
+      if (inst_mask)
+         ctx->dirty |= ETNA_DIRTY_VERTEX_BUFFERS;
+
+      /* reserves room for the state and the draw, so a flush of the command
+       * stream can not separate the two */
+      etna_emit_state(ctx);
+      etna_draw_one(ctx, info, draw, draw_mode, prims);
+   }
+
+   /* back to the stream state from set_vertex_buffers */
+   u_foreach_bit(x, inst_mask) {
+      vbs->cvb[x].FE_VERTEX_STREAM_BASE_ADDR.offset = vbs->vb[x].buffer_offset;
+      vbs->cvb[x].FE_VERTEX_STREAM_CONTROL =
+         FE_VERTEX_STREAM_CONTROL_VERTEX_STRIDE(vbs->vb[x].stride);
+   }
+   if (inst_mask)
+      ctx->dirty |= ETNA_DIRTY_VERTEX_BUFFERS;
+}
+
 static void
 etna_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
               const struct pipe_draw_indirect_info *indirect,
@@ -386,18 +459,22 @@ etna_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    /* Update state for this draw operation */
    etna_update_state_for_draw(ctx, info);
 
-   /* First, sync state, then emit DRAW_PRIMITIVES or DRAW_INDEXED_PRIMITIVES */
-   etna_emit_state(ctx);
+   uint32_t inst_mask = 0;
+   if (screen->specs.halti < 2)
+      inst_mask = etna_instanced_streams(ctx);
 
    if (screen->specs.halti >= 2) {
+      /* First, sync state, then emit DRAW_PRIMITIVES or DRAW_INDEXED_PRIMITIVES */
+      etna_emit_state(ctx);
+
       /* On HALTI2+ (GC3000 and higher) only use instanced drawing commands, as the blob does */
       etna_draw_instanced(ctx->stream, info->index_size, draw_mode, info->instance_count,
          draws[0].count, info->index_size ? info->index_bias : draws[0].start);
+   } else if (likely(info->instance_count == 1 && !inst_mask)) {
+      etna_emit_state(ctx);
+      etna_draw_one(ctx, info, &draws[0], draw_mode, prims);
    } else {
-      if (info->index_size)
-         etna_draw_indexed_primitives(ctx->stream, draw_mode, 0, prims, info->index_bias);
-      else
-         etna_draw_primitives(ctx->stream, draw_mode, draws[0].start, prims);
+      etna_draw_instances(ctx, info, &draws[0], draw_mode, prims, inst_mask);
    }
 
    if (DBG_ENABLED(ETNA_DBG_DRAW_STALL)) {

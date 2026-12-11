@@ -264,6 +264,13 @@ shader_texture_lod(const _mesa_glsl_parse_state *state)
    return state->ARB_shader_texture_lod_enable;
 }
 
+/* GL_EXT_shader_texture_lod (GLSL ES 1.00) */
+static bool
+es_shader_texture_lod(const _mesa_glsl_parse_state *state)
+{
+   return state->EXT_shader_texture_lod_enable;
+}
+
 static bool
 shader_texture_lod_and_rect(const _mesa_glsl_parse_state *state)
 {
@@ -3678,6 +3685,32 @@ builtin_builder::create_builtins()
 
    add_function("textureCubeGradARB",
                 _texture(ir_txd, shader_texture_lod, glsl_type::vec4_type,  glsl_type::samplerCube_type, glsl_type::vec3_type),
+                NULL);
+
+   add_function("texture2DLodEXT",
+                _texture(ir_txl, es_shader_texture_lod, glsl_type::vec4_type,  glsl_type::sampler2D_type, glsl_type::vec2_type),
+                NULL);
+
+   add_function("texture2DProjLodEXT",
+                _texture(ir_txl, es_shader_texture_lod, glsl_type::vec4_type,  glsl_type::sampler2D_type, glsl_type::vec3_type, TEX_PROJECT),
+                _texture(ir_txl, es_shader_texture_lod, glsl_type::vec4_type,  glsl_type::sampler2D_type, glsl_type::vec4_type, TEX_PROJECT),
+                NULL);
+
+   add_function("textureCubeLodEXT",
+                _texture(ir_txl, es_shader_texture_lod, glsl_type::vec4_type,  glsl_type::samplerCube_type, glsl_type::vec3_type),
+                NULL);
+
+   add_function("texture2DGradEXT",
+                _texture(ir_txd, es_shader_texture_lod, glsl_type::vec4_type,  glsl_type::sampler2D_type, glsl_type::vec2_type),
+                NULL);
+
+   add_function("texture2DProjGradEXT",
+                _texture(ir_txd, es_shader_texture_lod, glsl_type::vec4_type,  glsl_type::sampler2D_type, glsl_type::vec3_type, TEX_PROJECT),
+                _texture(ir_txd, es_shader_texture_lod, glsl_type::vec4_type,  glsl_type::sampler2D_type, glsl_type::vec4_type, TEX_PROJECT),
+                NULL);
+
+   add_function("textureCubeGradEXT",
+                _texture(ir_txd, es_shader_texture_lod, glsl_type::vec4_type,  glsl_type::samplerCube_type, glsl_type::vec3_type),
                 NULL);
 
    add_function("shadow1DGradARB",

@@ -2119,7 +2119,8 @@ get_vertex_array_attrib(struct gl_context *ctx,
       }
       goto error;
    case GL_VERTEX_ATTRIB_ARRAY_DIVISOR_ARB:
-      if ((_mesa_is_desktop_gl(ctx) && ctx->Extensions.ARB_instanced_arrays)
+      if (((_mesa_is_desktop_gl(ctx) || ctx->API == API_OPENGLES2) &&
+           ctx->Extensions.ARB_instanced_arrays)
           || _mesa_is_gles3(ctx)) {
          return vao->BufferBinding[array->BufferBindingIndex].InstanceDivisor;
       }
