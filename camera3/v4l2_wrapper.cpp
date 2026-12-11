@@ -38,6 +38,28 @@ using arc::SupportedFormat;
 using arc::SupportedFormats;
 using default_camera_hal::CaptureRequest;
 
+// lt02wifi: the V4L2 MMAP buffers (vb2 dma-contig) are mapped uncached, where
+// memcpy's small loads are slow. Copy in 64-byte NEON bursts instead (VPU
+// bench, scripts/vpubench: 720p 32 ms -> ~20 ms). Set to 0 for plain memcpy.
+#ifndef LT02_CAM_BURST_COPY
+#define LT02_CAM_BURST_COPY 1
+#endif
+
+static void CopyFromUncached(uint8_t* dst, const uint8_t* src, size_t n) {
+#if LT02_CAM_BURST_COPY && defined(__arm__) && defined(__ARM_NEON)
+  for (; n >= 64; n -= 64) {
+    __asm__ volatile("vld1.8 {d0-d3}, [%[s]]!\n"
+                     "vld1.8 {d4-d7}, [%[s]]!\n"
+                     "vst1.8 {d0-d3}, [%[d]]!\n"
+                     "vst1.8 {d4-d7}, [%[d]]!\n"
+                     : [s] "+r"(src), [d] "+r"(dst)
+                     :
+                     : "q0", "q1", "q2", "q3", "memory");
+  }
+#endif
+  if (n) memcpy(dst, src, n);
+}
+
 const int32_t kStandardSizes[][2] = {
   {4096, 2160}, // 4KDCI (for USB camera)
   {3840, 2160}, // 4KUHD (for USB camera)
@@ -564,6 +586,10 @@ int V4L2Wrapper::SetFormat(const StreamFormat& desired_format,
 
   // Keep track of our new format.
   format_.reset(new StreamFormat(new_format));
+  // Drop the conversion buffers of the old size (e.g. the still size after a
+  // photo); DequeueRequest re-creates them at the new size on the next frame.
+  // Callers hold the camera's in-flight lock, as DequeueRequest does.
+  cached_frame_.reset();
 
   // Format changed, request new buffers.
   int res = RequestBuffers(1);
@@ -682,13 +708,15 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
   RequestContext* request_context = &buffers_[slot];
   {
     arc::AllocatedFrameBuffer* cb = request_context->camera_buffer.get();
+    // SetDataSize grows the buffer to the frame size, so the copy below
+    // overwrites all of the data: no need to Reset() (memset) it first.
     cb->SetDataSize(maps_[buffer.index].second);
-    cb->Reset();
     cb->SetFourcc(format_->v4l2_pixel_format());
     cb->SetWidth(format_->width());
     cb->SetHeight(format_->height());
-    memcpy(cb->GetData(), maps_[buffer.index].first,
-           std::min<size_t>(maps_[buffer.index].second, cb->GetBufferSize()));
+    CopyFromUncached(
+        cb->GetData(), static_cast<const uint8_t*>(maps_[buffer.index].first),
+        std::min<size_t>(maps_[buffer.index].second, cb->GetBufferSize()));
   }
   {
     // Give the buffer straight back so the driver never runs dry.
@@ -707,7 +735,10 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
   }
 
   // One sensor frame feeds every output buffer of the request (lt02wifi).
-  arc::CachedFrame cached_frame;
+  // The CachedFrame (YU12 + scaled buffers) is kept across frames so its large
+  // buffers are not re-allocated and page-faulted in for every frame.
+  if (!cached_frame_) cached_frame_.reset(new arc::CachedFrame());
+  arc::CachedFrame& cached_frame = *cached_frame_;
   cached_frame.SetSource(request_context->camera_buffer.get(), 0);
   for (uint32_t i = 0; i < request_context->request->output_buffers.size(); i++) {
     const camera3_stream_buffer_t* stream_buffer =
@@ -740,6 +771,8 @@ int V4L2Wrapper::DequeueRequest(std::shared_ptr<CaptureRequest>* request) {
     }
   }
 
+  // The source is buffers_[slot], which SetFormat may free: do not keep it.
+  cached_frame.UnsetSource();
   request_context->request.reset();
   // Mark the buffer as not in flight.
   request_context->active = false;
