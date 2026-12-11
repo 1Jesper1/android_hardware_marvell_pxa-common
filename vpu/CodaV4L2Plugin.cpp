@@ -220,16 +220,48 @@ public:
         }
     }
 
+    // The 2D resampler fetches chroma in 16-row blocks, so a source whose chroma height is not a
+    // multiple of 16 (720p: 360 rows) reads past the end of the BO (the V plane is last) and
+    // takes an MMU fault. bit6 of debug.coda.blit (default off for now): blit the picture in two
+    // jobs, the last 32 rows (16 chroma rows, aligned) separately so no fetch leaves the BO.
     bool blitYuv420ToRgba(uint32_t srcHandle, uint32_t yOffset, uint32_t uOffset, uint32_t vOffset,
                           uint32_t srcYStride, uint32_t srcUVStride,
                           const void *dstKey, int dstPrimeFd, uint32_t dstStride,
                           uint32_t width, uint32_t height) {
+        if ((mBlitFlags & 64u) && height >= 64 && (height & 1u) == 0) {
+            const uint32_t tail = 32, top = height - tail;
+            if (!blitOnce(srcHandle, yOffset, uOffset, vOffset, srcYStride, srcUVStride,
+                          dstKey, dstPrimeFd, dstStride, width, top, 0)) {
+                return false;
+            }
+            return blitOnce(srcHandle, yOffset + top * srcYStride,
+                            uOffset + (top >> 1) * srcUVStride, vOffset + (top >> 1) * srcUVStride,
+                            srcYStride, srcUVStride, dstKey, dstPrimeFd, dstStride, width, tail,
+                            top * dstStride);
+        }
+        return blitOnce(srcHandle, yOffset, uOffset, vOffset, srcYStride, srcUVStride,
+                        dstKey, dstPrimeFd, dstStride, width, height, 0);
+    }
+
+    bool blitOnce(uint32_t srcHandle, uint32_t yOffset, uint32_t uOffset, uint32_t vOffset,
+                  uint32_t srcYStride, uint32_t srcUVStride,
+                  const void *dstKey, int dstPrimeFd, uint32_t dstStride,
+                  uint32_t width, uint32_t height, uint32_t dstOffset) {
         if (!mAvailable || srcHandle == 0 || dstPrimeFd < 0) {
             return false;
         }
         uint32_t dstHandle = getOrImportDstHandle(dstKey, dstPrimeFd);
         if (dstHandle == 0) {
             return false;
+        }
+        if (mBlitCount < 8) {
+            ALOGI("BOLOG blit#%u src gem=%u y@%u u@%u v@%u ystr=%u uvstr=%u | dst gem=%u fd=%d size=%lld "
+                  "dstoff=%u dststr=%u w=%u h=%u needdst=%llu needY=%llu needV_end=%llu",
+                  mBlitCount + 1, srcHandle, yOffset, uOffset, vOffset, srcYStride, srcUVStride,
+                  dstHandle, dstPrimeFd, (long long)lseek(dstPrimeFd, 0, SEEK_END), dstOffset, dstStride,
+                  width, height, (unsigned long long)dstOffset + (unsigned long long)dstStride * height,
+                  (unsigned long long)yOffset + (unsigned long long)srcYStride * height,
+                  (unsigned long long)vOffset + (unsigned long long)srcUVStride * ((height + 1) / 2));
         }
 
         constexpr uint32_t kFeOpLoadState = 0x08000000u;
@@ -288,6 +320,9 @@ public:
          *   setprop debug.coda.blit.unity <hex>  filter coefficient meaning 1.0 (def 4000)
          */
         const uint32_t kUnity = mUnity;
+        // test flags: bit4 = blit only height-16 rows (source overrun probe), bit5 = chroma stride = luma stride
+        if (mBlitFlags & 16u) { height -= 16; }
+        if (mBlitFlags & 32u) { srcUVStride = srcYStride; }
         const bool use9Tap = (mBlitFlags & 8u) != 0;
         std::vector<uint32_t> kernelWords((17 * 9 + 1) / 2, 0);
         for (uint32_t phase = 0; phase < 17; ++phase) {
@@ -346,7 +381,7 @@ public:
         emitState(VIVS_DE_STRETCH_FACTOR_HIGH,
                   VIVS_DE_STRETCH_FACTOR_HIGH_Y(0x10000u));
 
-        emitReloc(VIVS_DE_DEST_ADDRESS, 1, 0);
+        emitReloc(VIVS_DE_DEST_ADDRESS, 1, dstOffset);
         emitState(VIVS_DE_DEST_STRIDE, VIVS_DE_DEST_STRIDE_STRIDE(dstStride));
         emitState(VIVS_DE_DEST_ROTATION_CONFIG, 0);
         emitState(VIVS_DE_SRC_ROTATION_HEIGHT, 0);
@@ -1610,6 +1645,9 @@ private:
                 expbuf.flags = O_RDWR | O_CLOEXEC;
                 if (xioctl(mFd, VIDIOC_EXPBUF, &expbuf) == 0 && expbuf.fd >= 0) {
                     mCapBuffers[i].gemHandle = mEtna2d.importPrimeFd(expbuf.fd);
+                    ALOGI("BOLOG src cap#%zu gem=%u bosize=%lld v4l2len=%zu stride=%zu sliceh=%zu", i,
+                          mCapBuffers[i].gemHandle, (long long)lseek(expbuf.fd, 0, SEEK_END),
+                          mCapBuffers[i].length, (size_t)mCaptureStride, (size_t)mCaptureSliceHeight);
                     close(expbuf.fd);
                 }
             }
