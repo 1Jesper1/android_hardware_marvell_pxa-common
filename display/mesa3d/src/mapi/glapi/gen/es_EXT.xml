@@ -886,6 +886,40 @@
     </function>
 </category>
 
+<!-- GL_ANGLE_instanced_arrays: same entry points as EXT_instanced_arrays + EXT_draw_instanced, Chromium looks for this name -->
+<category name="GL_ANGLE_instanced_arrays" number="3010">
+    <function name="DrawArraysInstancedANGLE" alias="DrawArraysInstancedARB" es2="2.0">
+        <param name="mode" type="GLenum"/>
+        <param name="first" type="GLint"/>
+        <param name="count" type="GLsizei"/>
+        <param name="primcount" type="GLsizei"/>
+    </function>
+
+    <function name="DrawElementsInstancedANGLE" alias="DrawElementsInstancedARB" es2="2.0">
+        <param name="mode" type="GLenum"/>
+        <param name="count" type="GLsizei"/>
+        <param name="type" type="GLenum"/>
+        <param name="indices" type="const GLvoid *"/>
+        <param name="primcount" type="GLsizei"/>
+    </function>
+
+    <function name="VertexAttribDivisorANGLE" alias="VertexAttribDivisor" es2="2.0">
+        <param name="index" type="GLuint"/>
+        <param name="divisor" type="GLuint"/>
+    </function>
+</category>
+
+<!-- 156. GL_EXT_instanced_arrays -->
+<category name="GL_EXT_instanced_arrays" number="156">
+    <!-- DrawArraysInstancedEXT and DrawElementsInstancedEXT are in
+         ARB_draw_instanced.xml (GL_EXT_draw_instanced) -->
+
+    <function name="VertexAttribDivisorEXT" alias="VertexAttribDivisor" es2="2.0">
+        <param name="index" type="GLuint"/>
+        <param name="divisor" type="GLuint"/>
+    </function>
+</category>
+
 <category name="GL_OES_sample_shading" number="169">
     <function name="MinSampleShadingOES" alias="MinSampleShading" es2="3.0">
         <param name="value" type="GLfloat"/>
