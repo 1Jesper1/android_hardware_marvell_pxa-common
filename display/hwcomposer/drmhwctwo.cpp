@@ -888,7 +888,8 @@ HWC2::Error DrmHwcTwo::HwcDisplay::SetPowerMode(int32_t mode_in) {
 
 HWC2::Error DrmHwcTwo::HwcDisplay::SetVsyncEnabled(int32_t enabled) {
   supported(__func__);
-  vsync_worker_.VSyncControl(enabled);
+  // HWC2_VSYNC_ENABLE = 1, HWC2_VSYNC_DISABLE = 2: passing the int as bool made DISABLE mean enable.
+  vsync_worker_.VSyncControl(enabled == HWC2_VSYNC_ENABLE);
   return HWC2::Error::None;
 }
 
