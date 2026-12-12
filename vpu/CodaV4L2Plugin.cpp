@@ -1044,6 +1044,7 @@ public:
           mEosQueued(false),
           mSignalledError(false),
           mNativeBuffersEnabled(false),
+          mYv12(false),
           mCodedWidth(320),
           mCodedHeight(240),
           mCaptureStride(320),
@@ -1095,15 +1096,19 @@ protected:
                 auto *def = static_cast<OMX_PARAM_PORTDEFINITIONTYPE *>(params);
                 if (def->nPortIndex == kOutputPortIndex) {
                     def->format.video.eColorFormat =
-                            static_cast<OMX_COLOR_FORMATTYPE>(HAL_PIXEL_FORMAT_RGBA_8888);
-                    def->nBufferSize = alignUp(def->format.video.nFrameWidth, 32) * 4 *
-                                       def->format.video.nFrameHeight;
+                            static_cast<OMX_COLOR_FORMATTYPE>(nativeFormat());
+                    const size_t lumaStride = alignUp(def->format.video.nFrameWidth, 32);
+                    const size_t height = def->format.video.nFrameHeight;
+                    def->nBufferSize = mYv12
+                            ? lumaStride * height +
+                                      2 * alignUp(lumaStride / 2, 16) * ((height + 1) / 2)
+                            : lumaStride * 4 * height;
                 }
             } else if (index == OMX_IndexParamVideoPortFormat) {
                 auto *fmt = static_cast<OMX_VIDEO_PARAM_PORTFORMATTYPE *>(params);
                 if (fmt->nPortIndex == kOutputPortIndex) {
                     fmt->eColorFormat =
-                            static_cast<OMX_COLOR_FORMATTYPE>(HAL_PIXEL_FORMAT_RGBA_8888);
+                            static_cast<OMX_COLOR_FORMATTYPE>(nativeFormat());
                 }
             }
         }
@@ -1118,12 +1123,15 @@ protected:
                 return OMX_ErrorBadParameter;
             }
             mNativeBuffersEnabled = (enableParams->enable == OMX_TRUE);
+            // debug.coda.yuv=1: hand out YV12 buffers, which the display's DMA
+            // overlay can scan out, instead of converting to RGBA here.
+            mYv12 = property_get_bool("debug.coda.yuv", false);
             return OMX_ErrorNone;
         }
         if (mNativeBuffersEnabled && index == OMX_IndexParamPortDefinition) {
             const auto *inDef = static_cast<const OMX_PARAM_PORTDEFINITIONTYPE *>(params);
             if (inDef->nPortIndex == kOutputPortIndex &&
-                static_cast<int>(inDef->format.video.eColorFormat) == HAL_PIXEL_FORMAT_RGBA_8888) {
+                static_cast<int>(inDef->format.video.eColorFormat) == nativeFormat()) {
                 OMX_PARAM_PORTDEFINITIONTYPE copy = *inDef;
                 copy.format.video.eColorFormat = OMX_COLOR_FormatYUV420Planar;
                 return SoftVideoDecoderOMXComponent::internalSetParameter(index, &copy);
@@ -1131,7 +1139,7 @@ protected:
         } else if (mNativeBuffersEnabled && index == OMX_IndexParamVideoPortFormat) {
             const auto *inFmt = static_cast<const OMX_VIDEO_PARAM_PORTFORMATTYPE *>(params);
             if (inFmt->nPortIndex == kOutputPortIndex &&
-                static_cast<int>(inFmt->eColorFormat) == HAL_PIXEL_FORMAT_RGBA_8888) {
+                static_cast<int>(inFmt->eColorFormat) == nativeFormat()) {
                 OMX_VIDEO_PARAM_PORTFORMATTYPE copy = *inFmt;
                 copy.eColorFormat = OMX_COLOR_FormatYUV420Planar;
                 return SoftVideoDecoderOMXComponent::internalSetParameter(index, &copy);
@@ -1392,7 +1400,9 @@ protected:
                 const uint8_t *srcU = base + yPlaneSize;
                 const uint8_t *srcV = srcU + (yPlaneSize >> 2);
 
-                if (mNativeBuffersEnabled) {
+                if (mNativeBuffersEnabled && mYv12) {
+                    copyToYv12Buffer(outHeader, srcY, srcU, srcV);
+                } else if (mNativeBuffersEnabled) {
                     buffer_handle_t handle =
                             reinterpret_cast<buffer_handle_t>(outHeader->pBuffer);
                     // With adaptive playback the buffers are as wide as the largest
@@ -1559,6 +1569,7 @@ private:
     bool mEosQueued;
     bool mSignalledError;
     bool mNativeBuffersEnabled;
+    bool mYv12;
     uint32_t mCodedWidth;
     uint32_t mCodedHeight;
     size_t mCaptureStride;
@@ -1681,6 +1692,43 @@ private:
         ALOGI("Initialized CODA7542 decoder: %ux%u (coded %ux%u, stride=%zu)",
               mWidth, mHeight, mCodedWidth, mCodedHeight, mCaptureStride);
         return true;
+    }
+
+    int nativeFormat() const {
+        return mYv12 ? HAL_PIXEL_FORMAT_YV12 : HAL_PIXEL_FORMAT_RGBA_8888;
+    }
+
+    // Copy a decoded I420 picture into a gralloc YV12 buffer (Y, then V, then U).
+    void copyToYv12Buffer(OMX_BUFFERHEADERTYPE *outHeader, const uint8_t *srcY,
+                          const uint8_t *srcU, const uint8_t *srcV) {
+        const buffer_handle_t handle = reinterpret_cast<buffer_handle_t>(outHeader->pBuffer);
+        const size_t stride = alignUp(outputBufferWidth(), 32);
+        const size_t cStride = alignUp(stride / 2, 16);
+        const size_t height = outputBufferHeight();
+        const size_t cHeight = (height + 1) / 2;
+
+        outHeader->nFilledLen = 0;
+        void *dstPtr = nullptr;
+        status_t res = GraphicBufferMapper::get().lock(
+                handle, GRALLOC_USAGE_SW_WRITE_OFTEN, Rect(mWidth, mHeight), &dstPtr);
+        if (res != OK || !dstPtr) {
+            ALOGE("GraphicBufferMapper::lock (YV12) failed: %d", res);
+            return;
+        }
+        uint8_t *dstY = static_cast<uint8_t *>(dstPtr);
+        uint8_t *dstV = dstY + stride * height;
+        uint8_t *dstU = dstV + cStride * cHeight;
+        for (size_t row = 0; row < mHeight; ++row) {
+            burstCopy(dstY + row * stride, srcY + row * mCaptureStride, mWidth);
+        }
+        const size_t srcCStride = mCaptureStride >> 1;
+        for (size_t row = 0; row < (mHeight + 1u) / 2; ++row) {
+            burstCopy(dstV + row * cStride, srcV + row * srcCStride, (mWidth + 1u) / 2);
+            burstCopy(dstU + row * cStride, srcU + row * srcCStride, (mWidth + 1u) / 2);
+        }
+        GraphicBufferMapper::get().unlock(handle);
+        outHeader->nFilledLen = std::min<OMX_U32>(
+                outHeader->nAllocLen, stride * height + 2 * cStride * cHeight);
     }
 
     bool allocateMmapBuffers(enum v4l2_buf_type type, uint32_t count,

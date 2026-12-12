@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -284,9 +285,18 @@ static int etnaviv_bo_create(struct bo *bo, uint32_t width, uint32_t height, uin
 	 * via etnaviv's IOMMU (DRM_IOCTL_ETNAVIV_GEM_NEW) so the 96 MiB CMA pool
 	 * stays available for CODA7542 VPU DPB/capture buffers (which lack an IOMMU).
 	 */
-	bool allow_cma_scanout = (use_flags & (BO_USE_SCANOUT | BO_USE_CURSOR)) &&
-				 !is_planar_yv12 && !is_biplanar_yuv &&
-				 width <= 1024 && height <= 600;
+	bool is_yuv = is_planar_yv12 || is_biplanar_yuv;
+	/*
+	 * debug.gralloc.yuv_cma=1: give video buffers up to 720p contiguous
+	 * memory too, so the display's DMA overlay can scan them out (it scales;
+	 * it cannot rotate). Falls back to paged RAM when CMA is full.
+	 */
+	char prop[PROP_VALUE_MAX] = "";
+	bool yuv_cma = is_yuv && __system_property_get("debug.gralloc.yuv_cma", prop) > 0 &&
+		       prop[0] == '1';
+	bool fits = is_yuv ? (yuv_cma && width <= 1280 && height <= 736)
+			   : (width <= 1024 && height <= 600);
+	bool allow_cma_scanout = (use_flags & (BO_USE_SCANOUT | BO_USE_CURSOR)) && fits;
 	if (allow_cma_scanout) {
 		uint32_t cma_pitch = 0;
 		size_t cma_size = 0;
