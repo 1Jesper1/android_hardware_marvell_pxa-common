@@ -378,7 +378,12 @@ bool StaticProperties::OutputStreamsSupported(
     const camera3_stream_t* stream = stream_config->streams[i];
     if (IsOutputType(stream->stream_type)) {
       // Check that this stream is valid as an output.
-      const auto capabilities_iterator = stream_capabilities_.find(stream);
+      // configure_streams replaces IMPLEMENTATION_DEFINED with RGBA_8888, and a
+      // stream kept across a reconfiguration comes back with that format.
+      camera3_stream_t spec = *stream;
+      if (spec.format == HAL_PIXEL_FORMAT_RGBA_8888)
+        spec.format = HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED;
+      const auto capabilities_iterator = stream_capabilities_.find(&spec);
       if (capabilities_iterator == stream_capabilities_.end() ||
           !capabilities_iterator->second.output_supported) {
         ALOGE(
