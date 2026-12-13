@@ -31,6 +31,3 @@ BOARD_HAVE_BLUETOOTH := true
 # Audio (TinyALSA PXA-88PM805 with XML Audio Policy)
 BOARD_USES_ALSA_AUDIO := true
 USE_XML_AUDIO_POLICY_CONF := 1
-
-# Green video thumbnails: the MediaCodec block model path in FrameDecoder returns an empty frame here
-$(call soong_config_set_bool,stagefright,target_disable_thumbnail_block_model,true)
