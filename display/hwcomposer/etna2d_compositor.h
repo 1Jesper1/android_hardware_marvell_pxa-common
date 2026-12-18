@@ -73,6 +73,8 @@ class Etna2dCompositor {
     uint32_t fb_id_abgr = 0;
     struct etna_bo *bo = nullptr;
     UniqueFd busy_fence;
+    // Rects drawn by the last underlay frame; the rest of the buffer is transparent.
+    std::vector<int> drawn;
   };
 
   struct CachedBo {
@@ -115,6 +117,10 @@ class Etna2dCompositor {
   TargetSlot slots_[kNumTargetSlots];
   size_t next_slot_ = 0;
   int active_slot_ = -1;
+ public:
+  int active_slot() const { return active_slot_; }
+  int ReuseActive(uint32_t width, uint32_t height, DrmHwcLayer *out_layer);
+ private:
   std::vector<CachedBo> bo_cache_;
   uint64_t cache_seq_ = 0;
 

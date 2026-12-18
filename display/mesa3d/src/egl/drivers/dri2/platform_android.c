@@ -402,6 +402,46 @@ droid_create_image_from_native_buffer(_EGLDisplay *disp,
    return droid_create_image_from_prime_fds(disp, buf, priv);
 }
 
+static void
+droid_release_cached_images(struct dri2_egl_surface *dri2_surf)
+{
+   struct dri2_egl_display *dri2_dpy =
+      dri2_egl_display(dri2_surf->base.Resource.Display);
+
+   for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
+      __DRIimage *image = dri2_surf->color_buffers[i].image;
+      if (!image)
+         continue;
+
+      if (dri2_surf->dri_image_back == image)
+         dri2_surf->dri_image_back = NULL;
+      dri2_dpy->image->destroyImage(image);
+      dri2_surf->color_buffers[i].image = NULL;
+
+      struct ANativeWindowBuffer *buf = dri2_surf->color_buffers[i].buffer;
+      buf->common.decRef(&buf->common);
+   }
+}
+
+/* Forget the back image; destroy it only if no slot owns it. */
+static void
+droid_drop_back_image(struct dri2_egl_surface *dri2_surf)
+{
+   struct dri2_egl_display *dri2_dpy =
+      dri2_egl_display(dri2_surf->base.Resource.Display);
+   __DRIimage *image = dri2_surf->dri_image_back;
+
+   if (!image)
+      return;
+
+   dri2_surf->dri_image_back = NULL;
+   for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
+      if (dri2_surf->color_buffers[i].image == image)
+         return;
+   }
+   dri2_dpy->image->destroyImage(image);
+}
+
 static EGLBoolean
 droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
 {
@@ -457,6 +497,7 @@ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
       /* In case of all the buffers were recreated by ANativeWindow, reset
        * the color_buffers
        */
+      droid_release_cached_images(dri2_surf);
       for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
          dri2_surf->color_buffers[i].buffer = NULL;
          dri2_surf->color_buffers[i].age = 0;
@@ -471,8 +512,6 @@ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
 static EGLBoolean
 droid_window_enqueue_buffer(_EGLDisplay *disp, struct dri2_egl_surface *dri2_surf)
 {
-   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-
    /* To avoid blocking other EGL calls, release the display mutex before
     * we enter droid_window_enqueue_buffer() and re-acquire the mutex upon
     * return.
@@ -499,10 +538,7 @@ droid_window_enqueue_buffer(_EGLDisplay *disp, struct dri2_egl_surface *dri2_sur
 
    mtx_lock(&disp->Mutex);
 
-   if (dri2_surf->dri_image_back) {
-      dri2_dpy->image->destroyImage(dri2_surf->dri_image_back);
-      dri2_surf->dri_image_back = NULL;
-   }
+   droid_drop_back_image(dri2_surf);
 
    return EGL_TRUE;
 }
@@ -691,11 +727,8 @@ droid_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
       dri2_surf->window->common.decRef(&dri2_surf->window->common);
    }
 
-   if (dri2_surf->dri_image_back) {
-      _eglLog(_EGL_DEBUG, "%s : %d : destroy dri_image_back", __func__, __LINE__);
-      dri2_dpy->image->destroyImage(dri2_surf->dri_image_back);
-      dri2_surf->dri_image_back = NULL;
-   }
+   droid_drop_back_image(dri2_surf);
+   droid_release_cached_images(dri2_surf);
 
    if (dri2_surf->dri_image_front) {
       _eglLog(_EGL_DEBUG, "%s : %d : destroy dri_image_front", __func__, __LINE__);
@@ -799,11 +832,25 @@ get_back_bo(struct dri2_egl_surface *dri2_surf)
          return -1;
       }
 
+      bool cache = property_get_bool("debug.mesa.imgcache", true) &&
+                   dri2_surf->back &&
+                   dri2_surf->back->buffer == dri2_surf->buffer;
+
+      if (cache && dri2_surf->back->image) {
+         dri2_surf->dri_image_back = dri2_surf->back->image;
+         return 0;
+      }
+
       dri2_surf->dri_image_back =
          droid_create_image_from_native_buffer(disp, dri2_surf->buffer, NULL);
       if (!dri2_surf->dri_image_back) {
          _eglLog(_EGL_WARNING, "failed to create DRI image from FD");
          return -1;
+      }
+
+      if (cache) {
+         dri2_surf->buffer->common.incRef(&dri2_surf->buffer->common);
+         dri2_surf->back->image = dri2_surf->dri_image_back;
       }
    } else if (dri2_surf->base.Type == EGL_PBUFFER_BIT) {
       /* The EGL 1.5 spec states that pbuffers are single-buffered. Specifically,

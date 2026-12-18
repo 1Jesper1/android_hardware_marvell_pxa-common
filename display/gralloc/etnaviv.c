@@ -296,6 +296,11 @@ static int etnaviv_bo_create(struct bo *bo, uint32_t width, uint32_t height, uin
 		       prop[0] == '1';
 	bool fits = is_yuv ? (yuv_cma && width <= 1280 && height <= 736)
 			   : (width <= 1024 && height <= 600);
+	/* debug.gralloc.big_cma=1: also the launcher wallpaper (1024x812). */
+	char big[PROP_VALUE_MAX] = "";
+	if (!is_yuv && !fits && width == 1024 && height <= 832 &&
+	    __system_property_get("debug.gralloc.big_cma", big) > 0 && big[0] == '1')
+		fits = true;
 	bool allow_cma_scanout = (use_flags & (BO_USE_SCANOUT | BO_USE_CURSOR)) && fits;
 	if (allow_cma_scanout) {
 		uint32_t cma_pitch = 0;

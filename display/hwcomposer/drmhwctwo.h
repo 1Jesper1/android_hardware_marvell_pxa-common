@@ -62,6 +62,9 @@ class DrmHwcTwo : public hwc2_device_t {
     buffer_handle_t buffer() const {
       return buffer_;
     }
+    uint32_t alpha_pct() const { return static_cast<uint32_t>(alpha_ * 255.0f + 0.5f); }
+    uint64_t buf_gen() const { return buf_gen_; }
+    void bump_buf_gen() { ++buf_gen_; }
     void set_buffer(buffer_handle_t buffer) {
       buffer_ = buffer;
     }
@@ -151,6 +154,7 @@ class DrmHwcTwo : public hwc2_device_t {
     android_dataspace_t dataspace_ = HAL_DATASPACE_UNKNOWN;
     hwc_color_t color_ = {0, 0, 0, 0};
     bool was_device_ = false;
+    uint64_t buf_gen_ = 0;
   };
 
   struct HwcCallback {
@@ -220,6 +224,9 @@ class DrmHwcTwo : public hwc2_device_t {
     Etna2dCompositor etna2d_;
     bool use_etna2d_ = false;
     bool etna2d_has_dma_underlay_ = false;
+    std::vector<uint64_t> reuse_sig_;
+    int reuse_slot_ = -1;
+    uint64_t reuse_count_ = 0;
     std::shared_ptr<Importer> importer_;
     std::unique_ptr<Planner> planner_;
     const gralloc_module_t *gralloc_;

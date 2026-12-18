@@ -228,8 +228,9 @@ public:
     bool blitYuv420ToRgba(uint32_t srcHandle, uint32_t yOffset, uint32_t uOffset, uint32_t vOffset,
                           uint32_t srcYStride, uint32_t srcUVStride,
                           const void *dstKey, int dstPrimeFd, uint32_t dstStride,
-                          uint32_t width, uint32_t height) {
-        if ((mBlitFlags & 64u) && height >= 64 && (height & 1u) == 0) {
+                          uint32_t width, uint32_t height,
+                          uint32_t outW = 0, uint32_t outH = 0) {
+        if (outW == 0 && (mBlitFlags & 64u) && height >= 64 && (height & 1u) == 0) {
             const uint32_t tail = 32, top = height - tail;
             if (!blitOnce(srcHandle, yOffset, uOffset, vOffset, srcYStride, srcUVStride,
                           dstKey, dstPrimeFd, dstStride, width, top, 0)) {
@@ -241,13 +242,16 @@ public:
                             top * dstStride);
         }
         return blitOnce(srcHandle, yOffset, uOffset, vOffset, srcYStride, srcUVStride,
-                        dstKey, dstPrimeFd, dstStride, width, height, 0);
+                        dstKey, dstPrimeFd, dstStride, width, height, 0, outW, outH);
     }
 
     bool blitOnce(uint32_t srcHandle, uint32_t yOffset, uint32_t uOffset, uint32_t vOffset,
                   uint32_t srcYStride, uint32_t srcUVStride,
                   const void *dstKey, int dstPrimeFd, uint32_t dstStride,
-                  uint32_t width, uint32_t height, uint32_t dstOffset) {
+                  uint32_t width, uint32_t height, uint32_t dstOffset, uint32_t outW = 0,
+                  uint32_t outH = 0) {
+        const uint32_t dw = outW ? outW : width;
+        const uint32_t dh = outH ? outH : height;
         if (!mAvailable || srcHandle == 0 || dstPrimeFd < 0) {
             return false;
         }
@@ -378,9 +382,9 @@ public:
                   VIVS_DE_SRC_SIZE_X(width) | VIVS_DE_SRC_SIZE_Y(height));
         emitState(VIVS_DE_SRC_ORIGIN_FRACTION, 0);
         emitState(VIVS_DE_STRETCH_FACTOR_LOW,
-                  VIVS_DE_STRETCH_FACTOR_LOW_X(0x10000u));
+                  VIVS_DE_STRETCH_FACTOR_LOW_X(((width - 1u) << 16) / (dw - 1u)));
         emitState(VIVS_DE_STRETCH_FACTOR_HIGH,
-                  VIVS_DE_STRETCH_FACTOR_HIGH_Y(0x10000u));
+                  VIVS_DE_STRETCH_FACTOR_HIGH_Y(((height - 1u) << 16) / (dh - 1u)));
 
         emitReloc(VIVS_DE_DEST_ADDRESS, 1, dstOffset);
         emitState(VIVS_DE_DEST_STRIDE, VIVS_DE_DEST_STRIDE_STRIDE(dstStride));
@@ -395,8 +399,8 @@ public:
 
         emitState(VIVS_DE_CLIP_TOP_LEFT, 0);
         emitState(VIVS_DE_CLIP_BOTTOM_RIGHT,
-                  VIVS_DE_CLIP_BOTTOM_RIGHT_X(width) |
-                  VIVS_DE_CLIP_BOTTOM_RIGHT_Y(height));
+                  VIVS_DE_CLIP_BOTTOM_RIGHT_X(dw) |
+                  VIVS_DE_CLIP_BOTTOM_RIGHT_Y(dh));
         emitState(VIVS_DE_CONFIG, 0);
         emitState(VIVS_DE_ROT_ANGLE, 0);
         emitState(VIVS_DE_ROP,
@@ -425,8 +429,8 @@ public:
         emitState(VIVS_DE_VR_TARGET_WINDOW_LOW,
                   VIVS_DE_VR_TARGET_WINDOW_LOW_LEFT(0) | VIVS_DE_VR_TARGET_WINDOW_LOW_TOP(0));
         emitState(VIVS_DE_VR_TARGET_WINDOW_HIGH,
-                  VIVS_DE_VR_TARGET_WINDOW_HIGH_RIGHT(wEnd) |
-                  VIVS_DE_VR_TARGET_WINDOW_HIGH_BOTTOM(hEnd));
+                  VIVS_DE_VR_TARGET_WINDOW_HIGH_RIGHT(outW ? dw : wEnd) |
+                  VIVS_DE_VR_TARGET_WINDOW_HIGH_BOTTOM(outH ? dh : hEnd));
 
         // Kick the resampler (write-triggered).
         emitState(VIVS_DE_VR_CONFIG, VIVS_DE_VR_CONFIG_START_ONE_PASS_BLIT);
@@ -436,7 +440,7 @@ public:
             words.push_back(kFeOpDraw2D | (1u << 8));
             words.push_back(0);
             words.push_back(0);
-            words.push_back((static_cast<uint32_t>(height) << 16) | static_cast<uint32_t>(width));
+            words.push_back((dh << 16) | dw);
         }
 
         // Flush PE2D cache & stall FE->PE, then restore YUVRGB=disabled for shared 2D pipe
@@ -1071,7 +1075,8 @@ public:
           mNv12(false),
           mQueuedInputFrames(0) {
         initPorts(kNumInputBuffers, 512 * 1024 /* inputBufferSize */,
-                  kNumOmxOutputBuffers, mimeType, 2 /* minCompressionRatio */);
+                  property_get_bool("debug.coda.dmabuf", false) ? 6 : kNumOmxOutputBuffers,
+                  mimeType, 2 /* minCompressionRatio */);
     }
 
     virtual ~CodaV4L2Decoder() {
@@ -1119,7 +1124,7 @@ protected:
                             static_cast<OMX_COLOR_FORMATTYPE>(nativeFormat());
                     const size_t lumaStride = alignUp(def->format.video.nFrameWidth, 32);
                     const size_t height = def->format.video.nFrameHeight;
-                    def->nBufferSize = mYv12
+                    def->nBufferSize = (mYv12 && def->format.video.nFrameWidth <= 1280 && def->format.video.nFrameHeight <= 736)
                             ? lumaStride * height +
                                       2 * alignUp(lumaStride / 2, 16) * ((height + 1) / 2)
                             : lumaStride * 4 * height;
@@ -1145,7 +1150,8 @@ protected:
             mNativeBuffersEnabled = (enableParams->enable == OMX_TRUE);
             // debug.coda.yuv=1: hand out YV12 buffers, which the display's DMA
             // overlay can scan out, instead of converting to RGBA here.
-            mYv12 = property_get_bool("debug.coda.yuv", false);
+            mYv12 = property_get_bool("debug.coda.yuv", false) ||
+                    property_get_bool("debug.coda.dmabuf", false);
             return OMX_ErrorNone;
         }
         if (mNativeBuffersEnabled && index == OMX_IndexParamPortDefinition) {
@@ -1168,6 +1174,16 @@ protected:
         return SoftVideoDecoderOMXComponent::internalSetParameter(index, params);
     }
 
+    OMX_ERRORTYPE getConfig(OMX_INDEXTYPE index, OMX_PTR params) override {
+        OMX_ERRORTYPE err = SoftVideoDecoderOMXComponent::getConfig(index, params);
+        if (err == OMX_ErrorNone && index == OMX_IndexConfigCommonOutputCrop && mHalf) {
+            OMX_CONFIG_RECTTYPE *rect = static_cast<OMX_CONFIG_RECTTYPE *>(params);
+            rect->nWidth /= 2;
+            rect->nHeight = (rect->nHeight / 2) & ~1u;
+        }
+        return err;
+    }
+
     void onQueueFilled(OMX_U32 /* portIndex */) override {
         if (mSignalledError || mOutputPortSettingsChange != NONE) {
             return;
@@ -1188,6 +1204,11 @@ protected:
 
             // Handle Codec Config (SPS/PPS / VOL)
             if (inHeader->nFlags & OMX_BUFFERFLAG_CODECCONFIG) {
+                // New headers replace the kept ones (SPS and PPS may come one by one).
+                if (!mCsdPending) {
+                    mCsdData.clear();
+                    mCsdPending = true;
+                }
                 if (mV4L2PixFmt == V4L2_PIX_FMT_H264) {
                     appendAsAnnexB(inData, inLen, &mCsdData);
                     uint32_t spsW = 0, spsH = 0;
@@ -1217,7 +1238,7 @@ protected:
 
             // Prepare frame payload (prepending cached CSD if present)
             std::vector<uint8_t> framePayload;
-            if (!mCsdData.empty()) {
+            if ((mCsdPending || !mV4L2Initialized) && !mCsdData.empty()) {
                 framePayload.insert(framePayload.end(), mCsdData.begin(), mCsdData.end());
             }
             if (inLen > 0) {
@@ -1253,7 +1274,6 @@ protected:
                         mSignalledError = true;
                         return;
                     }
-                    mCsdData.clear();
                 } else {
                     // Empty EOS before any frame was ever sent
                     inQueue.erase(inQueue.begin());
@@ -1305,7 +1325,7 @@ protected:
                 }
                 mOutBuffers[outIdx].queued = true;
                 ++mQueuedInputFrames;
-                mCsdData.clear();
+                mCsdPending = false;
             }
 
             bool isEos = (inHeader->nFlags & OMX_BUFFERFLAG_EOS) != 0;
@@ -1351,6 +1371,11 @@ protected:
         }
 
         bool dequeuedFrame = false;
+        if (mDmabuf) {
+            for (BufferInfo *oi : outQueue) {
+                if (!queueDmaBuffer(oi)) break;
+            }
+        }
         while (!outQueue.empty()) {
             struct pollfd pfd;
             pfd.fd = mFd;
@@ -1361,7 +1386,9 @@ protected:
             // always ready on coda and would make poll() return in 0ms).
             // Once we've already dequeued a frame in this call, only check
             // non-blockingly for more so we don't stall the OMX looper thread.
-            int timeoutMs = mEosQueued ? 150 : (dequeuedFrame ? 0 : 25);
+            // Nothing re-runs this loop except a new OMX buffer. While input is
+            // backed up none may arrive, so keep the long wait there.
+            int timeoutMs = mEosQueued ? 150 : (dequeuedFrame ? 0 : (inQueue.empty() ? 5 : 25));
             int pr = poll(&pfd, 1, timeoutMs);
             reclaimV4L2OutputBuffers();
             if (pr <= 0) {
@@ -1371,7 +1398,7 @@ protected:
             struct v4l2_buffer capBuf;
             memset(&capBuf, 0, sizeof(capBuf));
             capBuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            capBuf.memory = V4L2_MEMORY_MMAP;
+            capBuf.memory = mDmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
 
             if (xioctl(mFd, VIDIOC_DQBUF, &capBuf) < 0) {
                 if (errno == EAGAIN) {
@@ -1380,7 +1407,25 @@ protected:
                 ALOGE("VIDIOC_DQBUF(CAPTURE) failed: %s", strerror(errno));
                 break;
             }
-            mCapBuffers[capBuf.index].queued = false;
+            BufferInfo *dmaInfo = nullptr;
+            if (mDmabuf) {
+                static struct timespec t0; static int n = 0; static long qsum = 0, osum = 0;
+                struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+                int qn = 0; for (auto &sl : mDmaSlots) if (sl.info) ++qn;
+                qsum += qn; osum += static_cast<long>(outQueue.size());
+                if (n == 0) t0 = now;
+                if (++n == 60) {
+                    long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+                    ALOGI("dmabuf dq: 60 frames in %ld ms, queued-in-v4l2 avg %ld, omx-out avg %ld", ms, qsum / 60, osum / 60);
+                    n = 0; qsum = osum = 0;
+                }
+                if (capBuf.index < mDmaSlots.size()) {
+                    dmaInfo = mDmaSlots[capBuf.index].info;
+                    mDmaSlots[capBuf.index] = DmaSlot();
+                }
+            } else {
+                mCapBuffers[capBuf.index].queued = false;
+            }
             dequeuedFrame = true;
 
             // Check visible crop via VIDIOC_G_SELECTION
@@ -1401,18 +1446,37 @@ protected:
                 handlePortSettingsChange(&portWillReset, visW, visH);
                 if (portWillReset) {
                     // Re-queue capture buffer before port reset
-                    if (xioctl(mFd, VIDIOC_QBUF, &capBuf) == 0) {
+                    if (!mDmabuf && xioctl(mFd, VIDIOC_QBUF, &capBuf) == 0) {
                         mCapBuffers[capBuf.index].queued = true;
                     }
+                    if (mDmabuf) stopAndCloseV4L2();  // the OMX buffers are about to be replaced
                     return;
                 }
             }
 
-            BufferInfo *outInfo = *outQueue.begin();
-            outQueue.erase(outQueue.begin());
+            BufferInfo *outInfo = nullptr;
+            if (mDmabuf) {
+                for (auto it = outQueue.begin(); it != outQueue.end(); ++it) {
+                    if (*it == dmaInfo) { outInfo = *it; outQueue.erase(it); break; }
+                }
+                if (!outInfo) {
+                    ALOGE("dmabuf capture: dequeued slot %u has no OMX buffer", capBuf.index);
+                    continue;
+                }
+            } else {
+                outInfo = *outQueue.begin();
+                outQueue.erase(outQueue.begin());
+            }
             OMX_BUFFERHEADERTYPE *outHeader = outInfo->mHeader;
 
-            if (capBuf.bytesused > 0) {
+            if (mDmabuf) {
+                const size_t ys = alignUp(outputBufferWidth(), 32);
+                const size_t cs = alignUp(ys / 2, 16);
+                const size_t hh = outputBufferHeight();
+                outHeader->nFilledLen = capBuf.bytesused > 0
+                        ? std::min<OMX_U32>(outHeader->nAllocLen, ys * hh + 2 * cs * ((hh + 1) / 2))
+                        : 0;
+            } else if (capBuf.bytesused > 0) {
                 const uint8_t *base =
                         static_cast<const uint8_t *>(mCapBuffers[capBuf.index].start);
                 size_t yPlaneSize = mCaptureStride * mCaptureSliceHeight;
@@ -1423,11 +1487,11 @@ protected:
                 // The planar copies below need split chroma; the RGBA paths read NV12 as is.
                 const uint8_t *planarU = srcU;
                 const uint8_t *planarV = srcV;
-                if (mNv12 && (!mNativeBuffersEnabled || mYv12)) {
+                if (mNv12 && (!mNativeBuffersEnabled || yv12Now())) {
                     splitChroma(srcU, &planarU, &planarV);
                 }
 
-                if (mNativeBuffersEnabled && mYv12) {
+                if (mNativeBuffersEnabled && yv12Now()) {
                     copyToYv12Buffer(outHeader, srcY, planarU, planarV);
                 } else if (mNativeBuffersEnabled) {
                     buffer_handle_t handle =
@@ -1437,6 +1501,15 @@ protected:
                     size_t dstStride = alignUp(outputBufferWidth(), 32) * 4;
                     size_t srcUVStride = mNv12 ? mCaptureStride : mCaptureStride >> 1;
                     bool hwBlitted = false;
+                    // Default on (debug.coda.half=0 turns it off): pictures wider than 1280 are halved by the
+                    // blit, so the GPU and the composer handle a quarter of the pixels.
+                    const bool half = mWidth > 1280 && mEtna2d.isAvailable() &&
+                                      property_get_bool("debug.coda.half", true);
+                    if (half != mHalf) {
+                        mHalf = half;
+                        notify(OMX_EventPortSettingsChanged, kOutputPortIndex,
+                               OMX_IndexConfigCommonOutputCrop, NULL);
+                    }
 
                     if (mEtna2d.isAvailable() &&
                         mCapBuffers[capBuf.index].gemHandle != 0 &&
@@ -1446,12 +1519,13 @@ protected:
                                 0,
                                 static_cast<uint32_t>(yPlaneSize),
                                 static_cast<uint32_t>(mNv12 ? yPlaneSize : yPlaneSize + (yPlaneSize >> 2)),
-                                static_cast<uint32_t>(mCaptureStride),
-                                static_cast<uint32_t>(srcUVStride),
+                                static_cast<uint32_t>(mHalf ? mCaptureStride * 2 : mCaptureStride),
+                                static_cast<uint32_t>(mHalf ? srcUVStride * 2 : srcUVStride),
                                 handle,
                                 handle->data[0],
                                 static_cast<uint32_t>(dstStride),
-                                mWidth, mHeight);
+                                mWidth, mHalf ? (mHeight / 2) & ~1u : mHeight,
+                                mHalf ? mWidth / 2 : 0, mHalf ? (mHeight / 2) & ~1u : 0);
                     }
 
                     if (hwBlitted && !mEtna2dVerified) {
@@ -1464,7 +1538,7 @@ protected:
                                     handle, GRALLOC_USAGE_SW_READ_OFTEN,
                                     Rect(mWidth, mHeight), &chkPtr) == OK && chkPtr) {
                             const uint32_t *p = static_cast<const uint32_t *>(chkPtr);
-                            const size_t nWords = (dstStride * mHeight) / 4;
+                            const size_t nWords = (dstStride * (mHalf ? mHeight / 2 : mHeight)) / 4;
                             for (size_t i = 0; i < nWords && allZero; i += 61) {
                                 allZero = (p[i] == 0);
                             }
@@ -1484,6 +1558,11 @@ protected:
                         OMX_U32 rgbaSize = static_cast<OMX_U32>(dstStride * mHeight);
                         outHeader->nFilledLen = std::min(outHeader->nAllocLen, rgbaSize);
                     } else {
+                        if (mHalf) {
+                            mHalf = false;
+                            notify(OMX_EventPortSettingsChanged, kOutputPortIndex,
+                                   OMX_IndexConfigCommonOutputCrop, NULL);
+                        }
                         void *dstPtr = nullptr;
                         status_t lockRes = GraphicBufferMapper::get().lock(
                                 handle,
@@ -1530,7 +1609,7 @@ protected:
             }
 
             // Re-queue CAPTURE buffer back to driver
-            if (!isLast) {
+            if (!isLast && !mDmabuf) {
                 if (xioctl(mFd, VIDIOC_QBUF, &capBuf) == 0) {
                     mCapBuffers[capBuf.index].queued = true;
                 }
@@ -1570,7 +1649,8 @@ protected:
     }
 
     void onPortFlushCompleted(OMX_U32 portIndex) override {
-        if (portIndex == kInputPortIndex && mV4L2Initialized) {
+        if ((portIndex == kInputPortIndex || (portIndex == kOutputPortIndex && mDmabuf)) &&
+            mV4L2Initialized) {
             // Reset V4L2 stream on input flush (seek)
             stopAndCloseV4L2();
         }
@@ -1580,6 +1660,7 @@ protected:
         SoftVideoDecoderOMXComponent::onReset();
         stopAndCloseV4L2();
         mCsdData.clear();
+        mCsdPending = false;
         mSignalledError = false;
     }
 
@@ -1587,6 +1668,7 @@ private:
     static constexpr uint32_t kNumInputBuffers = 4;
     static constexpr uint32_t kNumOmxOutputBuffers = 3;
     static constexpr uint32_t kNumV4L2CaptureBuffers = 6;
+    static constexpr uint32_t kNumDmaSlots = 16;
 
     uint32_t mV4L2PixFmt;
     int mFd;
@@ -1597,6 +1679,12 @@ private:
     bool mSignalledError;
     bool mNativeBuffersEnabled;
     bool mYv12;
+    // YV12 output (display overlay) only where yuv_cma can give contiguous buffers.
+    bool yv12Now() const { return mYv12 && mWidth <= 1280 && mHeight <= 736; }
+    bool mDmabuf = false;          // CAPTURE queue imports the OMX YV12 gralloc buffers (debug.coda.dmabuf)
+    bool mDmabufDisabled = false;  // probe failed once: stay on the copy path
+    struct DmaSlot { BufferInfo *info = nullptr; bool queued = false; };
+    std::vector<DmaSlot> mDmaSlots;
     uint32_t mCodedWidth;
     uint32_t mCodedHeight;
     size_t mCaptureStride;
@@ -1605,10 +1693,12 @@ private:
     std::vector<uint8_t> mScratchChroma;
     uint32_t mQueuedInputFrames;
     std::vector<uint8_t> mCsdData;
+    bool mCsdPending = false;  // headers not yet sent to the decoder
     std::vector<MmapBuffer> mOutBuffers;
     std::vector<MmapBuffer> mCapBuffers;
     Etna2dYuvBlitter mEtna2d;
     bool mEtna2dVerified = false;
+    bool mHalf = false;
 
     bool initV4L2() {
         stopAndCloseV4L2();
@@ -1653,7 +1743,10 @@ private:
         // Interleaved chroma decodes about 20% faster (1080p). Needs coda loaded with
         // disable_tiling=1, otherwise the frames come out tiled.
         mNv12 = property_get_bool("debug.coda.nv12", true);
-        fmtCap.fmt.pix.pixelformat = mNv12 ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_YUV420;
+        bool wantDma = yv12Now() && mNativeBuffersEnabled && !mDmabufDisabled &&
+                       property_get_bool("debug.coda.dmabuf", false);
+        fmtCap.fmt.pix.pixelformat = wantDma ? V4L2_PIX_FMT_YVU420
+                                     : mNv12 ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_YUV420;
         fmtCap.fmt.pix.field = V4L2_FIELD_NONE;
         if (xioctl(mFd, VIDIOC_S_FMT, &fmtCap) < 0) {
             ALOGE("VIDIOC_S_FMT(CAPTURE) failed: %s", strerror(errno));
@@ -1661,6 +1754,22 @@ private:
             return false;
         }
 
+        if (wantDma && (fmtCap.fmt.pix.pixelformat != V4L2_PIX_FMT_YVU420 ||
+                        fmtCap.fmt.pix.bytesperline != alignUp(outputBufferWidth(), 32) ||
+                        mCodedHeight != outputBufferHeight())) {
+            ALOGW("dmabuf capture: layout does not match gralloc YV12 (stride %u vs %zu, h %u vs %zu), copy path",
+                  fmtCap.fmt.pix.bytesperline, (size_t)alignUp(outputBufferWidth(), 32),
+                  mCodedHeight, (size_t)outputBufferHeight());
+            wantDma = false;
+            fmtCap.fmt.pix.pixelformat = mNv12 ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_YUV420;
+            fmtCap.fmt.pix.bytesperline = 0;
+            fmtCap.fmt.pix.sizeimage = 0;
+            if (xioctl(mFd, VIDIOC_S_FMT, &fmtCap) < 0) {
+                ALOGE("VIDIOC_S_FMT(CAPTURE) failed: %s", strerror(errno));
+                stopAndCloseV4L2();
+                return false;
+            }
+        }
         mNv12 = fmtCap.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12;
         mEtna2d.mNv12 = mNv12;
 
@@ -1676,13 +1785,15 @@ private:
             return false;
         }
 
-        if (!allocateMmapBuffers(V4L2_BUF_TYPE_VIDEO_CAPTURE, kNumV4L2CaptureBuffers, &mCapBuffers)) {
+        if (wantDma && setupDmabufCapture()) {
+            mDmabuf = true;
+        } else if (!allocateMmapBuffers(V4L2_BUF_TYPE_VIDEO_CAPTURE, kNumV4L2CaptureBuffers, &mCapBuffers)) {
             stopAndCloseV4L2();
             return false;
         }
 
         // Export CAPTURE buffers via VIDIOC_EXPBUF for zero-copy GC1000 2D YUV->RGBA blit
-        if (mEtna2d.init()) {
+        if (!mDmabuf && mEtna2d.init()) {
             for (size_t i = 0; i < mCapBuffers.size(); ++i) {
                 struct v4l2_exportbuffer expbuf;
                 memset(&expbuf, 0, sizeof(expbuf));
@@ -1729,8 +1840,61 @@ private:
         return true;
     }
 
+    // CAPTURE queue in DMABUF mode: REQBUFS only, buffers are queued as the OMX buffers arrive.
+    bool setupDmabufCapture() {
+        struct v4l2_requestbuffers req;
+        memset(&req, 0, sizeof(req));
+        req.count = kNumDmaSlots;
+        req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        req.memory = V4L2_MEMORY_DMABUF;
+        if (xioctl(mFd, VIDIOC_REQBUFS, &req) < 0 || req.count < 4) {
+            ALOGW("dmabuf capture: REQBUFS failed (%s, got %u), copy path", strerror(errno), req.count);
+            return false;
+        }
+        mDmaSlots.assign(req.count, DmaSlot());
+        // Probe: the first OMX buffer must be importable (contiguous dma-buf).
+        List<BufferInfo *> &outQueue = getPortQueue(kOutputPortIndex);
+        if (outQueue.empty() || !queueDmaBuffer(*outQueue.begin())) {
+            ALOGW("dmabuf capture: probe QBUF failed, copy path");
+            memset(&req, 0, sizeof(req));
+            req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            req.memory = V4L2_MEMORY_DMABUF;
+            xioctl(mFd, VIDIOC_REQBUFS, &req);
+            mDmaSlots.clear();
+            mDmabufDisabled = true;
+            return false;
+        }
+        ALOGI("dmabuf capture enabled: %u slots, stride %zu", req.count, (size_t)mCaptureStride);
+        return true;
+    }
+
+    bool queueDmaBuffer(BufferInfo *info) {
+        for (const DmaSlot &sl : mDmaSlots)
+            if (sl.info == info) return true;
+        int idx = -1;
+        for (size_t i = 0; i < mDmaSlots.size(); ++i)
+            if (!mDmaSlots[i].info) { idx = static_cast<int>(i); break; }
+        if (idx < 0) return false;
+        buffer_handle_t handle = reinterpret_cast<buffer_handle_t>(info->mHeader->pBuffer);
+        if (!handle || handle->numFds < 1 || handle->data[0] < 0) return false;
+        struct v4l2_buffer buf;
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_DMABUF;
+        buf.index = idx;
+        buf.m.fd = handle->data[0];
+        buf.length = 0;
+        if (xioctl(mFd, VIDIOC_QBUF, &buf) < 0) {
+            ALOGW("dmabuf QBUF failed: %s", strerror(errno));
+            return false;
+        }
+        mDmaSlots[idx].info = info;
+        mDmaSlots[idx].queued = true;
+        return true;
+    }
+
     int nativeFormat() const {
-        return mYv12 ? HAL_PIXEL_FORMAT_YV12 : HAL_PIXEL_FORMAT_RGBA_8888;
+        return yv12Now() ? HAL_PIXEL_FORMAT_YV12 : HAL_PIXEL_FORMAT_RGBA_8888;
     }
 
     // Split the interleaved chroma of an NV12 picture into U and V planes with
@@ -1780,18 +1944,39 @@ private:
             ALOGE("GraphicBufferMapper::lock (YV12) failed: %d", res);
             return;
         }
+        struct timespec t0, t1, t2;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         uint8_t *dstY = static_cast<uint8_t *>(dstPtr);
         uint8_t *dstV = dstY + stride * height;
         uint8_t *dstU = dstV + cStride * cHeight;
-        for (size_t row = 0; row < mHeight; ++row) {
-            burstCopy(dstY + row * stride, srcY + row * mCaptureStride, mWidth);
-        }
         const size_t srcCStride = mCaptureStride >> 1;
-        for (size_t row = 0; row < (mHeight + 1u) / 2; ++row) {
-            burstCopy(dstV + row * cStride, srcV + row * srcCStride, (mWidth + 1u) / 2);
-            burstCopy(dstU + row * cStride, srcU + row * srcCStride, (mWidth + 1u) / 2);
+        const size_t cRows = (mHeight + 1u) / 2;
+        auto copyPart = [&](size_t y0, size_t y1, size_t c0, size_t c1) {
+            for (size_t row = y0; row < y1; ++row)
+                burstCopy(dstY + row * stride, srcY + row * mCaptureStride, mWidth);
+            for (size_t row = c0; row < c1; ++row) {
+                burstCopy(dstV + row * cStride, srcV + row * srcCStride, (mWidth + 1u) / 2);
+                burstCopy(dstU + row * cStride, srcU + row * srcCStride, (mWidth + 1u) / 2);
+            }
+        };
+        if (property_get_bool("debug.coda.copy2", false) && mHeight >= 64) {
+            // Second core copies the lower half (reads of the uncached capture buffers dominate).
+            const size_t yh = (mHeight / 2) & ~1u, ch = yh / 2;
+            std::thread helper([&]() { copyPart(yh, mHeight, ch, cRows); });
+            copyPart(0, yh, 0, ch);
+            helper.join();
+        } else {
+            copyPart(0, mHeight, 0, cRows);
         }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
         GraphicBufferMapper::get().unlock(handle);
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        {
+            static long sumCopy = 0, sumUnlock = 0; static int n = 0;
+            sumCopy += (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
+            sumUnlock += (t2.tv_sec - t1.tv_sec) * 1000000L + (t2.tv_nsec - t1.tv_nsec) / 1000;
+            if (++n == 60) { ALOGI("YV12 copy avg %ld us, unlock %ld us (60 frames)", sumCopy / 60, sumUnlock / 60); n = 0; sumCopy = sumUnlock = 0; }
+        }
         outHeader->nFilledLen = std::min<OMX_U32>(
                 outHeader->nAllocLen, stride * height + 2 * cStride * cHeight);
     }
@@ -1932,6 +2117,8 @@ private:
             }
         }
         mCapBuffers.clear();
+        mDmaSlots.clear();
+        mDmabuf = false;
         mEtna2d.clearDstCache();
         if (mFd >= 0) {
             close(mFd);

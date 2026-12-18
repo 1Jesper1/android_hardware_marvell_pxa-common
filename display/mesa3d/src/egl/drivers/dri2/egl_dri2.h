@@ -337,6 +337,7 @@ struct dri2_egl_surface
    struct {
       struct ANativeWindowBuffer *buffer;
       int age;
+      __DRIimage *image;   /* cached import of buffer, holds a ref on it */
    } *color_buffers, *back;
 #endif
 
