@@ -17,6 +17,7 @@
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 #define LOG_TAG "hwc-drm-two"
 
+#include <cutils/properties.h>
 #include "drmdisplaycomposition.h"
 #include "drmhwcomposer.h"
 #include "drmhwctwo.h"
@@ -96,7 +97,8 @@ static bool HasAlphaDrmFormat(uint32_t fourcc) {
 
 static bool IsDrmLayerEligibleForMmpPlane(HWC2::Composition sf_type,
                                           const DrmHwcLayer &drm_layer,
-                                          bool is_overlay, bool has_underlay) {
+                                          bool is_overlay, bool has_underlay,
+                                          bool rgb_underlay) {
   if (sf_type != HWC2::Composition::Device &&
       sf_type != HWC2::Composition::Cursor)
     return false;
@@ -123,7 +125,8 @@ static bool IsDrmLayerEligibleForMmpPlane(HWC2::Composition sf_type,
     // PXA986 A0 DMA overlay single-plane packed RGB fetch corrupts x >= ~700
     // on scanlines (visible as a right-edge cutoff/smear in Launcher & Settings);
     // match Marvell's BSP HWOverlayComposer by restricting DMA to YUV layers.
-    if (!is_yuv)
+    // rgb_underlay (test): caller only allows full-screen opaque RGB here.
+    if (!is_yuv && !(rgb_underlay && drm_layer.alpha == 0xFF))
       return false;
     if (drm_layer.blending == DrmHwcBlending::kPreMult &&
         drm_layer.alpha != 0xFF)
@@ -259,10 +262,14 @@ HWC2::Error DrmHwcTwo::RegisterCallback(int32_t descriptor,
                                         hwc2_function_pointer_t function) {
   supported(__func__);
   auto callback = static_cast<HWC2::Callback>(descriptor);
-  callbacks_.emplace(callback, HwcCallback(data, function));
+  callbacks_.erase(callback);
+  if (function)
+    callbacks_.emplace(callback, HwcCallback(data, function));
 
   switch (callback) {
     case HWC2::Callback::Hotplug: {
+      if (!function)
+        break;
       auto hotplug = reinterpret_cast<HWC2_PFN_HOTPLUG>(function);
       hotplug(data, HWC_DISPLAY_PRIMARY,
               static_cast<int32_t>(HWC2::Connection::Connected));
@@ -370,7 +377,8 @@ HWC2::Error DrmHwcTwo::HwcDisplay::Init(std::vector<DrmPlane *> *planes) {
 HWC2::Error DrmHwcTwo::HwcDisplay::RegisterVsyncCallback(
     hwc2_callback_data_t data, hwc2_function_pointer_t func) {
   supported(__func__);
-  auto callback = std::make_shared<DrmVsyncCallback>(data, func);
+  auto callback =
+      func ? std::make_shared<DrmVsyncCallback>(data, func) : nullptr;
   vsync_worker_.RegisterCallback(std::move(callback));
   return HWC2::Error::None;
 }
@@ -606,8 +614,37 @@ HWC2::Error DrmHwcTwo::HwcDisplay::GetReleaseFences(uint32_t *num_elements,
   return HWC2::Error::None;
 }
 
+static int64_t NowUs() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+struct PresentStats {
+  int64_t total = 0, comp = 0, exec = 0, gap = 0, last_end = 0, n = 0, mx = 0;
+  int64_t t_comp = 0, t_exec = 0, t_start = 0;
+  ~PresentStats() {}
+  void End() {
+    int64_t e = NowUs();
+    int64_t d = e - t_start;
+    total += d; comp += t_comp; exec += t_exec;
+    if (last_end) gap += t_start - last_end;
+    if (d > mx) mx = d;
+    last_end = e;
+    if (++n == 60) {
+      ALOGI("present avg: total %lld comp %lld exec %lld gap-before %lld max %lld us (60)",
+            (long long)(total / 60), (long long)(comp / 60), (long long)(exec / 60),
+            (long long)(gap / 60), (long long)mx);
+      total = comp = exec = gap = mx = n = 0;
+    }
+  }
+};
+static PresentStats g_ps;
+struct PresentEnd { ~PresentEnd() { g_ps.End(); } };
+
 HWC2::Error DrmHwcTwo::HwcDisplay::PresentDisplay(int32_t *retire_fence) {
   supported(__func__);
+  g_ps.t_start = NowUs(); g_ps.t_comp = g_ps.t_exec = 0;
+  PresentEnd present_end__;
   std::vector<DrmCompositionDisplayLayersMap> layers_map;
   layers_map.emplace_back();
   DrmCompositionDisplayLayersMap &map = layers_map.back();
@@ -668,9 +705,43 @@ HWC2::Error DrmHwcTwo::HwcDisplay::PresentDisplay(int32_t *retire_fence) {
     DrmHwcLayer gra_layer;
     uint32_t disp_w = connector_->active_mode().h_display();
     uint32_t disp_h = connector_->active_mode().v_display();
-    int etna_ret = etna2d_.Composite(etna_inputs, disp_w, disp_h,
-                                     etna2d_has_dma_underlay_, &gra_layer,
-                                     &etna_out_fence, &etna_slot_idx);
+    // vendor.hwc.reuse_ui: with a DMA video underlay, when only the video changed
+    // keep the previous etna2d output (the UI layers are the same buffers).
+    std::vector<uint64_t> sig;
+    bool reuse = false;
+    const bool reuse_on = etna2d_has_dma_underlay_ &&
+                          property_get_bool("vendor.hwc.reuse_ui", false);
+    if (reuse_on) {
+      bool first = true;
+      for (std::pair<const uint32_t, DrmHwcTwo::HwcLayer *> &l : z_map) {
+        if (first) { first = false; continue; }
+        DrmHwcTwo::HwcLayer *h = l.second;
+        const hwc_rect_t f = h->display_frame();
+        const hwc_frect_t c = h->source_crop();
+        sig.push_back(h->buf_gen());
+        sig.push_back(reinterpret_cast<uintptr_t>(h->buffer()));
+        sig.push_back(static_cast<uint64_t>(static_cast<uint32_t>(f.left)) << 32 | static_cast<uint32_t>(f.top));
+        sig.push_back(static_cast<uint64_t>(static_cast<uint32_t>(f.right)) << 32 | static_cast<uint32_t>(f.bottom));
+        sig.push_back(static_cast<uint64_t>(c.left * 16) << 48 | static_cast<uint64_t>(c.top * 16) << 32 | static_cast<uint64_t>(c.right * 16) << 16 | static_cast<uint64_t>(c.bottom * 16));
+        sig.push_back(static_cast<uint64_t>(h->alpha_pct()) << 16 | static_cast<uint64_t>(h->blending()) << 8 | static_cast<uint64_t>(h->transform()));
+      }
+      reuse = !sig.empty() && sig == reuse_sig_ && reuse_slot_ >= 0 &&
+              reuse_slot_ == etna2d_.active_slot();
+    }
+    int64_t tc0__ = NowUs();
+    int etna_ret;
+    if (reuse && etna2d_.ReuseActive(disp_w, disp_h, &gra_layer) == 0) {
+      etna_ret = 0;
+      etna_slot_idx = static_cast<size_t>(reuse_slot_);
+      ++reuse_count_;
+    } else {
+      etna_ret = etna2d_.Composite(etna_inputs, disp_w, disp_h,
+                                   etna2d_has_dma_underlay_, &gra_layer,
+                                   &etna_out_fence, &etna_slot_idx);
+      reuse_sig_ = reuse_on ? sig : std::vector<uint64_t>();
+      reuse_slot_ = (reuse_on && !etna_ret) ? static_cast<int>(etna_slot_idx) : -1;
+    }
+    g_ps.t_comp = NowUs() - tc0__;
     for (Etna2dLayerInput &in : etna_inputs) {
       if (in.acquire_fence >= 0) {
         close(in.acquire_fence);
@@ -697,6 +768,8 @@ HWC2::Error DrmHwcTwo::HwcDisplay::PresentDisplay(int32_t *retire_fence) {
       map.layers.emplace_back(std::move(layer));
     }
   }
+  if (!(used_etna2d && etna2d_has_dma_underlay_))
+    reuse_slot_ = -1;
   if (map.layers.empty()) {
     if (etna_out_fence >= 0)
       close(etna_out_fence);
@@ -738,7 +811,9 @@ HWC2::Error DrmHwcTwo::HwcDisplay::PresentDisplay(int32_t *retire_fence) {
   }
 
   int out_fence = -1;
+  int64_t te0__ = NowUs();
   ret = compositor_.ExecuteComposition(std::move(composition), &out_fence);
+  g_ps.t_exec = NowUs() - te0__;
   if (ret) {
     ALOGE("Failed to apply the frame composition ret=%d", ret);
     if (out_fence >= 0)
@@ -767,11 +842,16 @@ HWC2::Error DrmHwcTwo::HwcDisplay::PresentDisplay(int32_t *retire_fence) {
     }
   }
 
+  static bool prev_direct = false;  // single display; vendor.hwc.early_release=0 turns it off
+  bool early = used_etna2d && !prev_direct && etna_out_fence >= 0 &&
+               property_get_bool("vendor.hwc.early_release", true);
+  prev_direct = !used_etna2d || dma_hwc_layer != NULL;
+
   for (std::pair<const hwc2_layer_t, DrmHwcTwo::HwcLayer> &l : layers_) {
     bool is_device = (l.second.validated_type() == HWC2::Composition::Device);
     if (used_etna2d && is_device) {
       int fence = (&l.second == dma_hwc_layer) ? out_fence
-                                               : merged_etna_release_fence;
+                  : early ? etna_out_fence : merged_etna_release_fence;
       l.second.set_release_fence(fence >= 0 ? dup(fence) : -1);
     } else if (out_fence >= 0 && (is_device || l.second.was_device())) {
       l.second.set_release_fence(dup(out_fence));
@@ -916,6 +996,18 @@ HWC2::Error DrmHwcTwo::HwcDisplay::ValidateDisplay(uint32_t *num_types,
               return a.second->z_order() < b.second->z_order();
             });
 
+  const bool rgb_underlay_on =
+      property_get_bool("vendor.hwc.rgb_underlay", false);
+  auto is_full_screen = [&](const HwcLayer *l) -> bool {
+    const hwc_rect_t f = l->display_frame();
+    const hwc_frect_t c = l->source_crop();
+    const int w = connector_->active_mode().h_display();
+    const int h = connector_->active_mode().v_display();
+    return f.left == 0 && f.top == 0 && f.right == w && f.bottom == h &&
+           static_cast<int>(c.right - c.left) == w &&
+           static_cast<int>(c.bottom - c.top) == h;
+  };
+
   auto try_layers = [&](const std::vector<HwcLayer *> &hw_layers,
                         bool overlay_only) -> bool {
     if (hw_layers.empty())
@@ -948,7 +1040,9 @@ HWC2::Error DrmHwcTwo::HwcDisplay::ValidateDisplay(uint32_t *num_types,
       }
 
       if (!IsDrmLayerEligibleForMmpPlane(hw_layers[i]->sf_type(), drm_layers[i],
-                                         is_overlay, has_underlay)) {
+                                         is_overlay, has_underlay,
+                                         rgb_underlay_on &&
+                                             is_full_screen(hw_layers[i]))) {
         ALOGV("ValidateDisplay: layer %zu ineligible (overlay=%d fmt=0x%x "
               "blend=%d alpha=%u tr=%d)",
               i, is_overlay, drm_layers[i].buffer->format,
@@ -1019,7 +1113,10 @@ HWC2::Error DrmHwcTwo::HwcDisplay::ValidateDisplay(uint32_t *num_types,
     }
   } else if (ordered_layers.size() == 2) {
     bool first_is_yuv = IsBufferYuv(gralloc_, ordered_layers[0].second->buffer());
-    if (first_is_yuv && !overlay_planes_.empty() && !primary_planes_.empty() &&
+    bool rgb_under = !first_is_yuv && rgb_underlay_on &&
+                     is_full_screen(ordered_layers[0].second);
+    if ((first_is_yuv || rgb_under) && !overlay_planes_.empty() &&
+        !primary_planes_.empty() &&
         try_layers({ordered_layers[0].second, ordered_layers[1].second},
                    false)) {
       device_layers.insert(ordered_layers[0].first);
@@ -1037,7 +1134,11 @@ HWC2::Error DrmHwcTwo::HwcDisplay::ValidateDisplay(uint32_t *num_types,
     }
   } else if (ordered_layers.size() >= 3) {
     bool first_is_yuv = IsBufferYuv(gralloc_, ordered_layers[0].second->buffer());
-    if (first_is_yuv && !overlay_planes_.empty() && !primary_planes_.empty() &&
+    bool rgb_under = !first_is_yuv && rgb_underlay_on &&
+                     is_full_screen(ordered_layers[0].second) &&
+                     all_etna2d_eligible(1);
+    if ((first_is_yuv || rgb_under) && !overlay_planes_.empty() &&
+        !primary_planes_.empty() &&
         ordered_layers[0].second->z_order() <
             ordered_layers[1].second->z_order() &&
         try_layers({ordered_layers[0].second}, true)) {
@@ -1094,6 +1195,7 @@ HWC2::Error DrmHwcTwo::HwcLayer::SetLayerBuffer(buffer_handle_t buffer,
       sf_type_ == HWC2::Composition::SolidColor)
     return HWC2::Error::None;
 
+  bump_buf_gen();
   set_buffer(buffer);
   set_acquire_fence(uf.get());
   return HWC2::Error::None;

@@ -5,6 +5,7 @@
 
 #define LOG_TAG "hwc-etna-2d"
 
+#include <cutils/properties.h>
 #include "etna2d_compositor.h"
 
 #include <errno.h>
@@ -871,6 +872,46 @@ int Etna2dCompositor::Composite(const std::vector<Etna2dLayerInput> &layers,
   CmdBuilder cmd;
   cmd.words.reserve(256);
 
+  // Over the DMA underlay the target starts transparent, so a premultiplied layer
+  // drawn first on empty pixels can simply be copied.
+  bool copy_first = false, copy_all = false;
+  std::vector<int> drawn;
+  if (transparent_bg && property_get_bool("vendor.hwc.underlay_copy", true)) {
+    bool plain = true, disjoint = true;
+    const PreparedLayer *first = nullptr;
+    std::vector<RectI> seen;
+    for (const PreparedLayer &p : prepared) {
+      if (p.visible_rects.empty())
+        continue;
+      if (p.is_solid_color || p.alpha != 0xFF ||
+          p.blending == HWC2::BlendMode::Coverage ||
+          p.transform != HWC2::Transform::None) {
+        plain = false;
+        break;
+      }
+      if (!first)
+        first = &p;
+      for (const RectI &o : seen)
+        if (p.dst_l < o.r && o.l < p.dst_r && p.dst_t < o.b && o.t < p.dst_b)
+          disjoint = false;
+      seen.push_back({p.dst_l, p.dst_t, p.dst_r, p.dst_b});
+      drawn.insert(drawn.end(), {p.dst_l, p.dst_t, p.dst_r, p.dst_b});
+    }
+    if (plain && first) {
+      copy_first = first->dst_l == 0 && first->dst_t == 0 &&
+                   first->dst_r == static_cast<int>(width) &&
+                   first->dst_b == static_cast<int>(height);
+      // Same separate rects as last time in this buffer: nothing to clear.
+      copy_all = disjoint && slot.drawn == drawn;
+      if (copy_first || copy_all)
+        skip_clear = true;
+    }
+    if (!plain || !disjoint)
+      drawn.clear();
+  }
+  slot.drawn = drawn;
+  bool first_drawn = false;
+
   if (!skip_clear) {
     uint32_t clear_val = transparent_bg ? 0x00000000u : 0xFF000000u;
     cmd.EmitStateReloc(VIVS_DE_DEST_ADDRESS, slot.bo, 0,
@@ -924,6 +965,11 @@ int Etna2dCompositor::Composite(const std::vector<Etna2dLayerInput> &layers,
     bool need_blend = (p.blending == HWC2::BlendMode::Premultiplied) ||
                       (p.blending == HWC2::BlendMode::Coverage) ||
                       (p.alpha != 0xFF);
+    if (!p.visible_rects.empty()) {
+      if (copy_all || (copy_first && !first_drawn))
+        need_blend = false;
+      first_drawn = true;
+    }
     uint32_t src_fmt =
         (p.blending == HWC2::BlendMode::None) ? p.fmt.de_opaque_format
                                               : p.fmt.de_format;
@@ -1178,6 +1224,30 @@ int Etna2dCompositor::Composite(const std::vector<Etna2dLayerInput> &layers,
     *out_slot_index = slot_idx;
 
   ++frames_composited_;
+  return 0;
+}
+
+int Etna2dCompositor::ReuseActive(uint32_t width, uint32_t height,
+                                  DrmHwcLayer *out_layer) {
+  if (active_slot_ < 0 || static_cast<size_t>(active_slot_) >= kNumTargetSlots)
+    return -EINVAL;
+  TargetSlot &slot = slots_[active_slot_];
+  if (slot.width != width || slot.height != height || !slot.fb_id_abgr)
+    return -EINVAL;
+  hwc_drm_bo_t bo = {};
+  bo.width = width;
+  bo.height = height;
+  bo.format = DRM_FORMAT_ABGR8888;
+  bo.pitches[0] = slot.pitch;
+  bo.gem_handles[0] = slot.gem_handle;
+  bo.fb_id = slot.fb_id_abgr;
+  bo.acquire_fence_fd = -1;
+  out_layer->buffer = DrmHwcBuffer(bo, &GetUnownedImporter());
+  out_layer->blending = DrmHwcBlending::kPreMult;
+  out_layer->alpha = 0xFF;
+  out_layer->transform = DrmHwcTransform::kIdentity;
+  out_layer->source_crop = DrmHwcRect<float>(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
+  out_layer->display_frame = DrmHwcRect<int>(0, 0, static_cast<int>(width), static_cast<int>(height));
   return 0;
 }
 
